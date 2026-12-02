@@ -6,6 +6,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
 
 @RestControllerAdvice
@@ -27,7 +28,7 @@ public class ApiErrors {
             .map(error -> FIELDS.getOrDefault(error.getField(), "入力内容") + ": " + error.getDefaultMessage()).findFirst().orElse("入力内容をご確認ください。");
         return ResponseEntity.badRequest().body(Map.of("message", message));
     }
-    @ExceptionHandler({HttpMessageNotReadableException.class, IllegalArgumentException.class})
+    @ExceptionHandler({HttpMessageNotReadableException.class, IllegalArgumentException.class, MethodArgumentTypeMismatchException.class})
     ResponseEntity<?> badInput(Exception ex) { return ResponseEntity.badRequest().body(Map.of("message", "入力形式をご確認ください。")); }
     @ExceptionHandler(DataIntegrityViolationException.class)
     ResponseEntity<?> conflict(DataIntegrityViolationException ex) {

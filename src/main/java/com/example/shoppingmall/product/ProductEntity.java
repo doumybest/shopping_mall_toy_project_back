@@ -25,6 +25,10 @@ public class ProductEntity extends BaseEntity {
     @Column(name="emoji", length=20, nullable=false)
     private String emoji;
 
+    @Lob
+    @Column(name="search_text")
+    private String searchText;
+
     @Column(name="image_url", length=1000, nullable=true)
     private String imageUrl;
 
@@ -52,6 +56,10 @@ public class ProductEntity extends BaseEntity {
 
     public String getEmoji() { return emoji; }
     public void setEmoji(String emoji) { this.emoji = emoji; }
+
+    public void refreshSearchText() {
+        searchText = ProductService.normalizeSearch(name + " " + description);
+    }
 
     public String getImageUrl() { return imageUrl; }
     public void setImageUrl(String imageUrl) { this.imageUrl = imageUrl; }

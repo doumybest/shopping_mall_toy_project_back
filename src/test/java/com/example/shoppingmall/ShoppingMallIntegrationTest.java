@@ -261,6 +261,242 @@ class ShoppingMallIntegrationTest {
         assertThat(guest.send("POST","/api/auth/logout",null,true).statusCode()).isEqualTo(204);
         assertThat(guest.send("GET","/api/auth/me",null,false).statusCode()).isEqualTo(401);
     }
+    @Test void catalogPagesApplyPriceStockAndSearchFilters() throws Exception {
+        String category = "検索検証";
+        for (int index = 0; index < 26; index++) {
+            products.create(new ProductService.Edit("Catalog " + index, category, 1000 + index,
+                "Filter description", "☕", "", index == 25 ? 0 : 3));
+        }
+        var guest = new Browser();
+        String query = "/api/products/catalog?category=" + URLEncoder.encode(category, java.nio.charset.StandardCharsets.UTF_8)
+            + "&search=filter&min=1000&max=1025&inStock=true&sort=low&page=";
+        var response = guest.send("GET", query + "0", null, false);
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        var first = json.readTree(response.body());
+        assertThat(first.get("total").asInt()).isEqualTo(25);
+        assertThat(first.get("products").size()).isEqualTo(24);
+        assertThat(first.get("products").get(0).get("price").asLong()).isEqualTo(1000);
+        var last = json.readTree(guest.send("GET", query + "1", null, false).body()).get("products");
+        assertThat(last.size()).isEqualTo(1);
+        assertThat(last.get(0).get("price").asLong()).isEqualTo(1024);
+    }
+
+    @Test void approvedLineReturnUpdatesReportsRecommendationsStockAndPointsOnce() throws Exception {
+        var buyer = member();
+        var first = product(1000, 5);
+        var second = product(2000, 5);
+        carts.put(buyer.id(), new CartService.Change(first.id(), 2));
+        carts.put(buyer.id(), new CartService.Change(second.id(), 1));
+        var order = orders.checkout(buyer.id(), checkout(0));
+
+        var buyerBrowser = new Browser();
+        buyerBrowser.csrf();
+        assertThat(buyerBrowser.login(buyer.email(), PASSWORD).statusCode()).isEqualTo(200);
+        buyerBrowser.csrf();
+        var admin = new Browser();
+        admin.csrf();
+        assertThat(admin.login("admin@test.example", "TestAdmin!12345").statusCode()).isEqualTo(200);
+        admin.csrf();
+        var guest = new Browser();
+        String related = "/api/products/" + first.id() + "/related";
+        var matches = guest.send("GET", related, null, false);
+        assertThat(matches.statusCode()).as(matches.body()).isEqualTo(200);
+        assertThat(json.readTree(matches.body()).get(0).get("id").asLong()).isEqualTo(second.id());
+
+        String request = "/api/orders/" + order.id() + "/returns";
+        var body = Map.of("productId", first.id(), "reason", "サイズが合いません");
+        assertThat(buyerBrowser.send("POST", request, body, true).statusCode()).isEqualTo(409);
+        orders.updateShipment(order.id(), com.example.shoppingmall.order.OrderEntity.ShippingStatus.SHIPPED);
+        orders.updateShipment(order.id(), com.example.shoppingmall.order.OrderEntity.ShippingStatus.DELIVERED);
+        var submitted = buyerBrowser.send("POST", request, body, true);
+        assertThat(submitted.statusCode()).as(submitted.body()).isEqualTo(200);
+        assertThat(buyerBrowser.send("POST", request, body, true).body()).isEqualTo(submitted.body());
+        String decision = "/api/admin/returns/" + json.readTree(submitted.body()).get("orderItemId").asLong();
+        assertThat(buyerBrowser.send("PUT", decision, Map.of("approved", true), true).statusCode()).isEqualTo(403);
+        assertThat(admin.send("GET", "/api/admin/returns", null, false).body()).contains("REQUESTED");
+
+        var salesBefore = admin.send("GET", "/api/admin/sales?days=1", null, false);
+        assertThat(salesBefore.statusCode()).as(salesBefore.body()).isEqualTo(200);
+        long priorRefunds = json.readTree(salesBefore.body()).get("days").get(0).get("refunds").asLong();
+        var approved = admin.send("PUT", decision, Map.of("approved", true), true);
+        assertThat(approved.statusCode()).as(approved.body()).isEqualTo(200);
+        assertThat(json.readTree(approved.body()).get("refundAmount").asLong()).isEqualTo(2000);
+        assertThat(admin.send("PUT", decision, Map.of("approved", true), true).body()).isEqualTo(approved.body());
+        assertThat(products.findById(first.id()).stock()).isEqualTo(5);
+        assertThat(products.findById(second.id()).stock()).isEqualTo(4);
+        assertThat(members.byId(buyer.id()).points()).isEqualTo(20);
+        assertThat(orders.points(buyer.id()).getFirst().kind()).isEqualTo("RETURN");
+        assertThat(guest.send("GET", related, null, false).body()).isEqualTo("[]");
+        var salesAfter = admin.send("GET", "/api/admin/sales?days=1", null, false);
+        assertThat(json.readTree(salesAfter.body()).get("days").get(0).get("refunds").asLong())
+            .isEqualTo(priorRefunds + 2000);
+    }
+
+    @Test void catalogNormalizesBothWidthsAndReturnsStructuredQueryErrors() throws Exception {
+        jdbc.update("""
+            INSERT INTO mall_products (name, category, price, description, emoji, stock, active)
+            VALUES (?, ?, 1000, ?, 'x', 5, 1)
+            """, "ＡＢＣ幅テスト", "幅テスト", "旧データのカメラ");
+        products.backfillSearchText();
+        var product = products.create(new ProductService.Edit("更新テスト", "幅テスト", 1000, "未更新", "x", "", 5));
+        products.update(product.id(), new ProductService.Edit("更新テスト", "幅テスト", 1000, "ｶﾒﾗ", "x", "", 5));
+        var guest = new Browser();
+        for (String keyword : List.of("カメラ", "ｶﾒﾗ")) {
+            var result = guest.send("GET", "/api/products/catalog?search="
+                + URLEncoder.encode(keyword, java.nio.charset.StandardCharsets.UTF_8), null, false);
+            assertThat(result.statusCode()).as(result.body()).isEqualTo(200);
+            assertThat(result.body()).contains("ＡＢＣ幅テスト", "更新テスト");
+        }
+        var ascii = guest.send("GET", "/api/products/catalog?search=abc", null, false);
+        assertThat(ascii.statusCode()).as(ascii.body()).isEqualTo(200);
+        assertThat(ascii.body()).contains("ＡＢＣ幅テスト");
+        for (String query : List.of("page=abc", "min=x", "inStock=abc", "page=-1")) {
+            var bad = guest.send("GET", "/api/products/catalog?" + query, null, false);
+            assertThat(bad.statusCode()).isEqualTo(400);
+            assertThat(json.readTree(bad.body()).get("message").asText()).isNotBlank();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void combinedLineRefundAndPointsNeverExceedLineValueAndReconcile(boolean legacyApproval) throws Exception {
+        var buyer = member();
+        var funding = product(200300, 2);
+        carts.put(buyer.id(), new CartService.Change(funding.id(), 1));
+        orders.checkout(buyer.id(), checkout(0));
+        var lines = List.of(product(1001, 3), product(1001, 3), product(1001, 3));
+        for (var line : lines) carts.put(buyer.id(), new CartService.Change(line.id(), 1));
+        var order = orders.checkout(buyer.id(), checkout(2003));
+        deliver(order.id());
+        var buyerBrowser = authenticated(buyer.email(), PASSWORD);
+        var admin = authenticated("admin@test.example", "TestAdmin!12345");
+        long refunds = 0;
+        long restored = 0;
+        for (var line : lines.reversed()) {
+            long id = requestReturn(buyerBrowser, order.id(), line.id());
+            assertThat(admin.send("PUT", "/api/admin/returns/" + id, Map.of("approved", true), true).statusCode()).isEqualTo(200);
+            long refunded = jdbc.queryForObject("SELECT refund_amount FROM mall_returns WHERE order_item_id = ?", Long.class, id);
+            long points = jdbc.queryForObject("SELECT restored_points FROM mall_returns WHERE order_item_id = ?", Long.class, id);
+            assertThat(refunded + points).isLessThanOrEqualTo(line.price());
+            if (legacyApproval && line.id() == lines.getLast().id()) {
+                jdbc.update("UPDATE mall_returns SET restored_points = restored_points + 1, balance_after = balance_after + 1 WHERE order_item_id = ?", id);
+                jdbc.update("UPDATE mall_members SET points = points + 1 WHERE id = ?", buyer.id());
+                points++;
+            } else if (!legacyApproval) {
+                assertThat(refunded + points).isEqualTo(line.price());
+            }
+            refunds += refunded;
+            restored += points;
+        }
+        assertThat(refunds).isEqualTo(1000);
+        assertThat(restored).isEqualTo(2003);
+        assertThat(members.byId(buyer.id()).points()).isEqualTo(2003);
+    }
+
+    @Test void concurrentAdminsApproveOneReturnExactlyOnce() throws Exception {
+        var buyer = member();
+        var product = product(1000, 3);
+        carts.put(buyer.id(), new CartService.Change(product.id(), 1));
+        var order = orders.checkout(buyer.id(), checkout(0));
+        deliver(order.id());
+        long itemId = requestReturn(authenticated(buyer.email(), PASSWORD), order.id(), product.id());
+
+        var firstAdmin = authenticated("admin@test.example", "TestAdmin!12345");
+        var otherAdmin = members.create(new MemberService.Registration(UUID.randomUUID() + "@test.example",
+            PASSWORD, "返品管理者"), "ADMIN");
+        var secondAdmin = authenticated(otherAdmin.email(), PASSWORD);
+
+        try (var pool = Executors.newFixedThreadPool(2); var blocker = jdbc.getDataSource().getConnection()) {
+            blocker.setAutoCommit(false);
+            try (var lock = blocker.prepareStatement("SELECT id FROM mall_members WHERE id = ? FOR UPDATE")) {
+                lock.setLong(1, buyer.id());
+                try (var locked = lock.executeQuery()) { assertThat(locked.next()).isTrue(); }
+                var gate = new CountDownLatch(2);
+                Callable<HttpResponse<String>> approveFirst = () -> {
+                    gate.countDown();
+                    return firstAdmin.send("PUT", "/api/admin/returns/" + itemId, Map.of("approved", true), true);
+                };
+                var first = pool.submit(approveFirst);
+                var second = pool.submit(() -> {
+                    gate.countDown();
+                    return secondAdmin.send("PUT", "/api/admin/returns/" + itemId, Map.of("approved", true), true);
+                });
+                try {
+                    assertThat(gate.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThatThrownBy(() -> first.get(500, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                    assertThat(second.isDone()).isFalse();
+                } finally {
+                    blocker.commit();
+                }
+                var result = first.get(15, TimeUnit.SECONDS);
+                assertThat(result.statusCode()).as(result.body()).isEqualTo(200);
+                var duplicate = second.get(15, TimeUnit.SECONDS);
+                assertThat(duplicate.statusCode()).as(duplicate.body()).isEqualTo(200);
+                assertThat(duplicate.body()).isEqualTo(result.body());
+            }
+        }
+        assertThat(products.findById(product.id()).stock()).isEqualTo(3);
+        assertThat(members.byId(buyer.id()).points()).isZero();
+        assertThat(orders.points(buyer.id()).stream().filter(point -> point.kind().equals("RETURN"))).hasSize(1);
+        assertThat(jdbc.queryForObject("SELECT refund_amount FROM mall_returns WHERE order_item_id = ?", Long.class, itemId))
+            .isEqualTo(1000L);
+    }
+
+    @Test void returnApprovalRollsBackWhenStockWriteFails() throws Exception {
+        var buyer = member();
+        var product = product(1000, 3);
+        carts.put(buyer.id(), new CartService.Change(product.id(), 1));
+        var order = orders.checkout(buyer.id(), checkout(0));
+        deliver(order.id());
+        long itemId = requestReturn(authenticated(buyer.email(), PASSWORD), order.id(), product.id());
+        var admin = authenticated("admin@test.example", "TestAdmin!12345");
+        String path = "/api/admin/returns/" + itemId;
+
+        jdbc.execute("ALTER TABLE mall_products ADD CONSTRAINT test_return_stock CHECK (id <> "
+            + product.id() + " OR stock <= 2)");
+        try {
+            var failed = admin.send("PUT", path, Map.of("approved", true), true);
+            assertThat(failed.statusCode()).isBetween(400, 599);
+            assertThat(products.findById(product.id()).stock()).isEqualTo(2);
+            assertThat(members.byId(buyer.id()).points()).isEqualTo(10);
+            assertThat(orders.points(buyer.id())).hasSize(1);
+            var row = jdbc.queryForMap("""
+                SELECT status AS state, refund_amount AS refund, resolved_at AS resolved_time
+                FROM mall_returns WHERE order_item_id = ?
+                """, itemId);
+            assertThat(row.get("state")).isEqualTo("REQUESTED");
+            assertThat(((Number) row.get("refund")).longValue()).isZero();
+            assertThat(row.get("resolved_time")).isNull();
+        } finally {
+            jdbc.execute("ALTER TABLE mall_products DROP CONSTRAINT test_return_stock");
+        }
+
+        var retried = admin.send("PUT", path, Map.of("approved", true), true);
+        assertThat(retried.statusCode()).as(retried.body()).isEqualTo(200);
+        assertThat(products.findById(product.id()).stock()).isEqualTo(3);
+        assertThat(members.byId(buyer.id()).points()).isZero();
+    }
+
+    private Browser authenticated(String email, String password) throws Exception {
+        var browser = new Browser();
+        browser.csrf();
+        assertThat(browser.login(email, password).statusCode()).isEqualTo(200);
+        browser.csrf();
+        return browser;
+    }
+
+    private void deliver(long orderId) {
+        orders.updateShipment(orderId, com.example.shoppingmall.order.OrderEntity.ShippingStatus.SHIPPED);
+        orders.updateShipment(orderId, com.example.shoppingmall.order.OrderEntity.ShippingStatus.DELIVERED);
+    }
+
+    private long requestReturn(Browser buyer, long orderId, long productId) throws Exception {
+        var response = buyer.send("POST", "/api/orders/" + orderId + "/returns",
+            Map.of("productId", productId, "reason", "返品テスト"), true);
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        return json.readTree(response.body()).get("orderItemId").asLong();
+    }
+
     class Browser {
         final HttpClient client=HttpClient.newBuilder().cookieHandler(new CookieManager(null,CookiePolicy.ACCEPT_ALL)).build();
         String token;

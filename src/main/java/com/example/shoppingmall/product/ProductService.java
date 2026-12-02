@@ -1,7 +1,9 @@
 package com.example.shoppingmall.product;
 
 import jakarta.validation.constraints.*;
+import java.text.Normalizer;
 import java.util.List;
+import java.util.Locale;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.*;
@@ -48,10 +50,22 @@ public class ProductService {
         product.setCategory(body.category().trim());
         product.setPrice(body.price());
         product.setDescription(body.description().trim());
+        product.refreshSearchText();
         product.setEmoji(body.emoji());
         product.setImageUrl(body.imageUrl());
         product.setStock(body.stock());
     }
+    @Transactional
+    public void backfillSearchText() {
+        for (long id : repository.findIdsMissingSearchText()) {
+            lockEntity(id).refreshSearchText();
+        }
+    }
+
+    static String normalizeSearch(String value) {
+        return Normalizer.normalize(value, Normalizer.Form.NFKC).toLowerCase(Locale.JAPAN);
+    }
+
     public static Product view(ProductEntity product) {
         return new Product(product.getId(),product.getName(),product.getCategory(),product.getPrice(),
             product.getDescription(),product.getEmoji(),product.getImageUrl(),product.getStock(),product.getActive());

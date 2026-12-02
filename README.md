@@ -43,7 +43,7 @@
    | [V4__yen_only_oracle.sql](src/main/resources/db/migrations/V4__yen_only_oracle.sql) | 日本円固定に伴い通貨識別列を削除します。スクリプトは `MALL`／`FREEPDB1` への接続と既存データの条件を確認します。金額の換算は行いません。 |
    | [V5__events_shipping_oracle.sql](src/main/resources/db/migrations/V5__events_shipping_oracle.sql) | 配送ステータス、イベント、会員クーポンを追加します。既存注文は発送準備中、クーポン割引なしで初期化されます。 |
 
-既存環境でイベント画像を使用するには、V5 の適用後に [V6__event_images_oracle.sql](src/main/resources/db/migrations/V6__event_images_oracle.sql) を一度実行します。イベント削除には、続けて [V7__event_deletion_oracle.sql](src/main/resources/db/migrations/V7__event_deletion_oracle.sql) を適用します。
+既存環境でイベント画像を使用するには、V5 の適用後に [V6__event_images_oracle.sql](src/main/resources/db/migrations/V6__event_images_oracle.sql) を一度実行します。イベント削除には、続けて [V7__event_deletion_oracle.sql](src/main/resources/db/migrations/V7__event_deletion_oracle.sql) を適用します。既存の V7 スキーマには [V8__product_returns_oracle.sql](src/main/resources/db/migrations/V8__product_returns_oracle.sql) を適用します。続けて [V9__catalog_search_oracle.sql](src/main/resources/db/migrations/V9__catalog_search_oracle.sql) を適用してからアプリを起動します。初回起動時に既存商品の検索用テキストを生成します。
 
 Oracle モードでは SQL の自動初期化を無効にしています。起動時に Hibernate の `ddl-auto=validate` がエンティティとスキーマの整合性を検証します。JPA への移行自体に追加 SQL は不要です。H2 デモでは起動時に `schema-h2.sql` を実行します。
 
@@ -58,6 +58,7 @@ IntelliJ IDEA の実行構成に設定するか、Maven や Java を起動する
 | `DB_PASSWORD` | 既定は空欄。Oracle ユーザーのパスワードを設定します。 |
 | `PORT` | `8080`。バックエンドの HTTP ポートです。 |
 | `COOKIE_SECURE` | `false`。HTTPS で運用する場合は `true` に設定します。 |
+| `MALL_DEMO_SEED` | 既定は無効。`demo` プロファイルで `true` にすると、未投入の H2 にサンプル会員・商品・注文を追加します。`demo,demo-data` で起動する場合は設定を省略できます。 |
 | `MALL_ADMIN_EMAIL` | 初回作成する管理者のメールアドレスです。管理者が不要なら設定を省略できます。 |
 | `MALL_ADMIN_PASSWORD` | 新規管理者のログイン用パスワードです。10〜64文字かつ UTF-8 で72バイト以内です。 |
 | `MAIL_HOST` | SMTP サーバーのホスト名です。Gmail の例は `smtp.gmail.com` です。 |
@@ -81,11 +82,42 @@ mvn -version
 mvn test
 ```
 
-Oracle を用意せずに起動する場合は、次のコマンドを実行します。
+<a id="demo-server"></a>
+
+#### H2 デモを起動する
+
+`demo` プロファイルは [application-demo.yml](src/main/resources/application-demo.yml) の `jdbc:h2:file:./data/mall;MODE=Oracle;DATABASE_TO_LOWER=TRUE` に接続します。作業ディレクトリが `back` なら保存先は `back/data/mall.mv.db` です。サンプルと、デモ上で作成した注文・返品は再起動後も残ります。`data/` は Git の管理外です。E2E・受入テストは専用の H2 メモリー DB を使用します。
+
+**既存の画面をデモに切り替える場合**は、通常のバックエンドを止め、`back` から同じポートで起動します。
 
 ```powershell
+Set-Location 'C:\WorkSpace\shopping_mall_test\back'
+$env:PORT = '8080'
 mvn spring-boot:run "-Dspring-boot.run.profiles=demo"
 ```
+
+**通常環境と同時に使う場合**は、通常のバックエンドを8080で動かしたまま、デモ専用の PowerShell タブで次を実行します。`SERVER_ADDRESS` はデモ用バックエンドの待受先をこのPCに限定します。
+
+```powershell
+Set-Location 'C:\WorkSpace\shopping_mall_test\back'
+$env:PORT = '18082'
+$env:SERVER_ADDRESS = '127.0.0.1'
+mvn spring-boot:run "-Dspring-boot.run.profiles=demo"
+```
+
+別のタブで `Invoke-RestMethod 'http://127.0.0.1:18082/api/health'` を実行してから、デモ用 Vite を `5175` で起動します。PowerShell の環境変数は設定したセッションに残るため、通常環境を起動するタブと分けてください。同じ H2 ファイルを使うデモの二重起動は避け、ファイルロックが出た場合は先に起動したデモを停止します。 [フロントエンドの転送先設定](../front/README.md#demo-proxy)
+
+**共有サンプルデータを使う場合**は、リポジトリ取得後に `back` から次を実行します。IntelliJ IDEA では Active profiles に `demo,demo-data` を指定します。
+
+```powershell
+mvn spring-boot:run "-Dspring-boot.run.profiles=demo,demo-data"
+```
+
+Git で共有する [生成コード](src/main/java/com/example/shoppingmall/common/DemoDataset.java) が、H2 に会員100人、15カテゴリーの商品210点、注文300件を初回だけ追加します。空のデモ DB では基本商品6点を含めて216件になります。固定シードから商品・会員・注文内容を再現し、注文日時は初回起動日を基準に設定します。会員は `demo-shop-001@example.test` ～ `demo-shop-100@example.test`、パスワードは `DemoShop2026!` です。
+
+`demo-data` はサンプル投入を有効にします。既存の方法として、`demo` プロファイルに `MALL_DEMO_SEED=true` を指定しても同じデータが生成されます。投入後は `demo` だけで再開できます。各開発者が作成した注文・返品や管理者は、その開発者のローカル H2 ファイルに保存されます。
+
+**管理画面を使う場合**は、デモ用バックエンドの起動前に `MALL_ADMIN_EMAIL` と `MALL_ADMIN_PASSWORD` を設定し、H2 側に管理者を作成します。IntelliJ IDEA ではデモ用実行構成の `Environment variables` に `MALL_ADMIN_EMAIL=demo-admin@example.test` と、任意の10〜64文字のパスワードを `MALL_ADMIN_PASSWORD` として設定してから起動します。管理者はデモ DB に保存されます。ログイン後に「商品管理」から「売上」と「返品」を利用できます。サンプル会員でのログインには SMTP 設定を省略でき、新規会員のメール認証を試す場合は設定が必要です。
 
 Oracle を使う場合は、接続先とパスワードを設定し、プロファイルを指定せずに起動します。パスワードはプロンプトから入力します。
 
@@ -118,6 +150,8 @@ java -jar target/shopping-mall-0.1.0-SNAPSHOT.jar --spring.profiles.active=demo
 3. `Run → Edit Configurations` で `ShoppingMallApplication` の実行構成を作成し、作業ディレクトリを `back` に設定します。
 4. `Environment variables` に必要な環境変数を入力します。`Active profiles` は Oracle なら空欄、H2 なら `demo` にします。
 5. `ShoppingMallApplication.main` を実行し、`/api/health` の応答を確認します。テストは Maven ツールウィンドウの `Lifecycle → test` から実行できます。
+
+通常環境とデモを切り替える場合は、実行構成を複製して `ShoppingMall Demo` として保存できます。`Active profiles` に `demo` を設定します。その欄がない場合は環境変数 `SPRING_PROFILES_ACTIVE=demo` を使います。作業ディレクトリは `C:\WorkSpace\shopping_mall_test\back` にします。ポートを切り替えて使う場合は `PORT=8080`、通常環境と同時に使う場合は `PORT=18082` と `SERVER_ADDRESS=127.0.0.1` を設定します。初回のサンプル投入や管理者作成に必要な環境変数も同じ実行構成に設定できます。
 
 ## プロジェクト構成
 
@@ -213,6 +247,8 @@ FROM mall_point_ledger ORDER BY id DESC;
 | POST | `/api/auth/login`、`/api/auth/logout` | セッションの開始と終了 |
 | GET | `/api/auth/me` | ログイン中の会員情報 |
 | GET | `/api/products`、`/api/products/{id}` | 商品一覧と詳細 |
+| GET | `/api/products/categories`、`/api/products/{id}/related` | 販売中の商品カテゴリー、同時購入された在庫のある商品（最大5件） |
+| GET | `/api/products/catalog` | `search`、`category`、`min`、`max`、`inStock`、`sort`（`latest`・`low`・`high`）、`page`（0始まり）で検索。全件数と最大24件を返します |
 | POST / PUT / DELETE | `/api/admin/products`（POST）、`/api/admin/products/{id}`（PUT・DELETE） | 管理者による商品登録・更新・販売停止 |
 | GET / PUT / DELETE | `/api/cart`（GET・PUT）、`/api/cart/{productId}`（DELETE） | 自分のカートの参照・数量設定・削除 |
 | GET / PUT / DELETE | `/api/wishlist`（GET）、`/api/wishlist/{productId}`（PUT・DELETE） | 自分のお気に入りの参照・追加・解除 |
@@ -224,6 +260,11 @@ FROM mall_point_ledger ORDER BY id DESC;
 | GET | `/api/coupons` | ログイン中の会員が利用できるクーポン一覧 |
 | GET | `/api/coupons/claimed-events` | 利用済みを含む、ログイン中の会員が受け取ったイベント ID の一覧 |
 | GET / POST / PUT / DELETE | `/api/admin/events`（GET・POST）、`/api/admin/events/{id}`（PUT・DELETE） | 管理者によるイベント一覧・登録・更新。`imageData` に JPEG・PNG・WebP のデータ URL を指定できます（512 KB まで）。未指定は画像を維持し、空文字で画像を取り除きます。削除すると一覧と公開ページから消え、発行済みのクーポンと注文履歴は保持されます |
+| GET | `/api/returns` | 自分の返品申請一覧 |
+| POST | `/api/orders/{orderId}/returns` | 配達済みの注文明細を `productId` と `reason` で返品申請 |
+| GET | `/api/admin/returns` | `status`（既定は `REQUESTED`）と `page`（0始まり、30件）で返品申請を取得 |
+| PUT | `/api/admin/returns/{itemId}` | JSON の `approved`（真偽値）で返品を承認・却下 |
+| GET | `/api/admin/sales` | `days`（1〜90、既定30）の日別注文件数・決済額・返金額と販売数上位5商品 |
 | GET | `/api/admin/orders?page=0` | 管理者向けの配送管理一覧。1ページ30件。ページ番号は0から始まります |
 | PUT | `/api/admin/orders/{orderId}/shipping` | 管理者による配送ステータス更新。JSON の `shippingStatus` を指定します |
 | GET / POST / DELETE | `/api/products/{productId}/reviews`（GET・POST）、`/api/reviews/{reviewId}`（DELETE） | レビューの閲覧・投稿・削除 |
@@ -232,6 +273,24 @@ API を直接呼び出す場合は、`GET /api/auth/csrf` が返す `headerName`
 
 ## テストと現在の提供範囲
 
+単体テストは JUnit・AssertJ・Mockito で実装します。テスト名の `@DisplayName` に日本語で正常系・異常系・境界値を示し、メソッド内は「前提・操作・期待結果」の順に記述します。Spring Boot や DB の起動なしで単体テストのみを実行できます。
+
+```powershell
+mvn "-Dtest=*UnitTest,ProductServiceTest" test
+```
+
+| 対象 | 単体テストクラス |
+| --- | --- |
+| メール認証・会員登録 | `AuthenticationUnitTest` |
+| 商品管理・商品検索・ページング・同時購入推薦 | `ProductServiceTest`、`CatalogControllerUnitTest` |
+| カート・お気に入り・レビュー | `CartReviewUnitTest` |
+| イベント・画像・クーポン | `EventUnitTest` |
+| 注文・模擬決済・在庫・ポイント・配送 | `OrderServiceUnitTest` |
+| 管理者売上・返品 | `SalesReturnControllerUnitTest` |
+| デモデータ生成・再投入防止 | `DemoDatasetUnitTest` |
+
+SQL の実行結果、認可・CSRF、並行処理や実トランザクションのロールバックは結合テストで確認します。
+
 `mvn test` では、H2 の Oracle 互換モードを使い、会員権限と CSRF、メール認証、二重注文、同時注文時の在庫、トランザクションのロールバック、ポイント精算、レビュー権限、公開バナーの取得、クーポンの受取と注文への適用、配送ステータスの更新などを確認します。メール送信のテストはローカル SMTP サーバーを使用します。実際の Oracle への接続や Gmail での受信は、それぞれの環境で別途確認してください。
 
-現行版はローカル学習用の MVP です。大規模な一覧のページング、パスワード再設定、ログイン試行回数の制限、配送業者との連携、注文の一部取消、画像アップロード、外部決済の承認・Webhook・返金照合は未実装です。公開環境に配置する場合は、HTTPS、`COOKIE_SECURE=true`、同一オリジンの `/api` プロキシ、データベースや SMTP の認証情報の管理が必要です。
+現行版はローカル学習用の MVP です。パスワード再設定、ログイン試行回数の制限、配送業者との連携、注文の一部取消、商品画像のアップロード、外部決済の承認・Webhook・返金照合は未実装です。公開環境に配置する場合は、HTTPS、`COOKIE_SECURE=true`、同一オリジンの `/api` プロキシ、データベースや SMTP の認証情報の管理が必要です。

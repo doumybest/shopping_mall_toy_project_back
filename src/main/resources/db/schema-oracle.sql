@@ -15,6 +15,7 @@ CREATE TABLE mall_products (
  category VARCHAR2(40 CHAR) NOT NULL,
  price NUMBER(19) NOT NULL CHECK (price BETWEEN 1 AND 100000000),
  description CLOB NOT NULL,
+ search_text CLOB,
  emoji VARCHAR2(20 CHAR) NOT NULL,
  image_url VARCHAR2(1000 CHAR),
  stock NUMBER(10) DEFAULT 0 NOT NULL CHECK (stock >= 0),
@@ -112,6 +113,20 @@ CREATE INDEX ix_orders_member ON mall_orders(member_id,id);
 CREATE INDEX ix_order_items_order ON mall_order_items(order_id);
 CREATE INDEX ix_point_member ON mall_point_ledger(member_id,id);
 CREATE INDEX ix_reviews_product ON mall_reviews(product_id,id);
+CREATE TABLE mall_returns (
+ order_item_id NUMBER(19) PRIMARY KEY REFERENCES mall_order_items(id),
+ status VARCHAR2(16 CHAR) NOT NULL CHECK (status IN ('REQUESTED','APPROVED','REJECTED')),
+ reason VARCHAR2(500 CHAR) NOT NULL,
+ requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+ resolved_at TIMESTAMP,
+ balance_after NUMBER(19),
+ refund_amount NUMBER(19) DEFAULT 0 NOT NULL CHECK (refund_amount >= 0),
+ restored_points NUMBER(19) DEFAULT 0 NOT NULL CHECK (restored_points >= 0),
+ revoked_points NUMBER(19) DEFAULT 0 NOT NULL CHECK (revoked_points >= 0)
+);
+CREATE INDEX ix_order_items_product ON mall_order_items(product_id,order_id);
+CREATE INDEX ix_orders_created ON mall_orders(created_at);
+CREATE INDEX ix_returns_requested ON mall_returns(status,requested_at);
 CREATE TABLE mall_email_verifications (
  email VARCHAR2(200 CHAR) PRIMARY KEY,
  code_hash VARCHAR2(100 CHAR),

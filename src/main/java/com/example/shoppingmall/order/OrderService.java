@@ -10,6 +10,7 @@ import java.time.LocalDateTime;
 import java.util.*;
 import java.util.stream.Collectors;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -42,11 +43,12 @@ public class OrderService {
     private final ProductService products;
     private final CartService carts;
     private final EventService events;
+    private final JdbcTemplate sql;
 
     public OrderService(OrderRepository repository,OrderItemRepository items,PaymentRepository payments,
-            PointLedgerRepository ledger,MemberService members,ProductService products,CartService carts,EventService events) {
+            PointLedgerRepository ledger,MemberService members,ProductService products,CartService carts,EventService events,JdbcTemplate sql) {
         this.repository=repository;this.items=items;this.payments=payments;this.ledger=ledger;
-        this.members=members;this.products=products;this.carts=carts;this.events=events;
+        this.members=members;this.products=products;this.carts=carts;this.events=events;this.sql=sql;
     }
     private OrderEntity owned(long memberId,long id) {
         return repository.findByIdAndMember_Id(id,memberId)
@@ -177,8 +179,19 @@ public class OrderService {
         ledger.save(entry);
     }
     public List<PointEntry> points(long memberId) {
-        return ledger.findAllByMember_IdOrderByIdDesc(memberId).stream().map(entry -> new PointEntry(
-            entry.getId(),entry.getOrder().getId(),entry.getKind(),entry.getAmount(),entry.getBalanceAfter(),entry.getCreatedAt().toString())).toList();
+        return sql.query("""
+            SELECT id, order_id, kind, amount, balance_after, event_at FROM (
+                SELECT id, order_id, kind, amount, balance_after, created_at AS event_at
+                FROM mall_point_ledger WHERE member_id = ?
+                UNION ALL
+                SELECT -i.id, i.order_id, 'RETURN', r.restored_points - r.revoked_points, r.balance_after, r.resolved_at
+                FROM mall_returns r JOIN mall_order_items i ON i.id = r.order_item_id
+                JOIN mall_orders o ON o.id = i.order_id
+                WHERE o.member_id = ? AND r.status = 'APPROVED' AND (r.restored_points <> 0 OR r.revoked_points <> 0)
+            ) history ORDER BY event_at DESC, id DESC
+            """, (rs, row) -> new PointEntry(rs.getLong("id"), rs.getLong("order_id"), rs.getString("kind"),
+                rs.getLong("amount"), rs.getLong("balance_after"),
+                rs.getTimestamp("event_at").toLocalDateTime().toString()), memberId, memberId);
     }
     private static Order view(OrderEntity order,List<Line> lines) {
         return new Order(order.getId(),order.getStatus(),order.getSubtotal(),order.getPointsUsed(),order.getAmountPaid(),

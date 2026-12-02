@@ -11,6 +11,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 @Component
+@org.springframework.core.annotation.Order(0)
 public class Bootstrap implements ApplicationRunner {
     private final MemberRepository memberRepository;
     private final ProductRepository productRepository;
@@ -33,6 +34,7 @@ public class Bootstrap implements ApplicationRunner {
                 throw new IllegalStateException("一般会員を自動で管理者に変更することはできません。別のメールアドレスをご利用ください。");
             }
         }
+        products.backfillSearchText();
         if(productRepository.count()==0) {
             products.create(new ProductService.Edit("デイリーセラミックマグ","暮らし・雑貨",1800,"一日のはじまりを彩る、お気に入りのカップ。","☕","",30));
             products.create(new ProductService.Edit("ナチュラルキャンバスバッグ","ファッション",2900,"気軽なお出かけに、毎日持ちたくなるバッグ。","👜","",25));

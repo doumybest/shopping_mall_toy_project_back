@@ -1,0 +1,4 @@
+# Use this profile together with demo to generate the shared sample dataset.
+mall:
+  demo:
+    seed: true

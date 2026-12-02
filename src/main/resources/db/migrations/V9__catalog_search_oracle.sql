@@ -1,0 +1,2 @@
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+ALTER TABLE mall_products ADD (search_text CLOB);
