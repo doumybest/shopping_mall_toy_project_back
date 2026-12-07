@@ -28,7 +28,13 @@ public class MemberEntity extends BaseEntity {
     @Column(name="email_verified_at")
     private LocalDateTime emailVerifiedAt;
 
+    @Column(name="blacklist_reason", length=300)
+    private String blacklistReason;
+
     public MemberEntity() {}
+
+    public String getBlacklistReason() { return blacklistReason; }
+    public void setBlacklistReason(String blacklistReason) { this.blacklistReason = blacklistReason; }
 
     public String getEmail() { return email; }
     public void setEmail(String email) { this.email = email; }

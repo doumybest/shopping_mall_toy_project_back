@@ -19,10 +19,24 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 @Transactional(readOnly=true)
 public class OrderService {
+    public record ConfirmedItem(long productId, long unitPrice, int quantity) {}
+    public record Confirmation(@NotNull List<@NotNull ConfirmedItem> items, long discount) {
+        void verify(List<Line> lines, long actualDiscount) {
+            var byProduct = Comparator.comparingLong(ConfirmedItem::productId);
+            var actual = lines.stream().map(line -> new ConfirmedItem(line.productId(), line.unitPrice(), line.quantity()))
+                .sorted(byProduct).toList();
+            if (actualDiscount != discount || !actual.equals(items.stream().sorted(byProduct).toList()))
+                throw new ResponseStatusException(HttpStatus.CONFLICT,"カート内容が変更されました。最新の内容を確認して再度ご注文ください。");
+        }
+    }
     public record Checkout(@NotBlank @Pattern(regexp="[A-Za-z0-9_-]{16,64}") String requestKey,
         @Min(0) @Max(1000000000) long pointsUsed,@NotBlank @Size(max=50) String recipient,
         @NotBlank @Pattern(regexp="[0-9+() -]{8,30}") String phone,@NotBlank @Size(min=5,max=300) String address,
-        @NotNull @Pattern(regexp="MOCK_CARD|MOCK_PAY") String paymentMethod, @Positive Long couponEventId) {
+        @NotNull @Pattern(regexp="MOCK_CARD|MOCK_PAY") String paymentMethod, @Positive Long couponEventId,
+        @NotNull @jakarta.validation.Valid Confirmation confirmation) {
+        public Checkout(String requestKey,long pointsUsed,String recipient,String phone,String address,String paymentMethod,Long couponEventId) {
+            this(requestKey,pointsUsed,recipient,phone,address,paymentMethod,couponEventId,null);
+        }
         public Checkout(String requestKey, long pointsUsed, String recipient, String phone, String address, String paymentMethod) {
             this(requestKey, pointsUsed, recipient, phone, address, paymentMethod, null);
         }
@@ -58,6 +72,16 @@ public class OrderService {
     public Order detail(long memberId,long id) { return view(owned(memberId,id),lines(id)); }
     public List<Order> list(long memberId) {
         List<OrderEntity> orders=repository.findAllByMember_IdOrderByIdDesc(memberId);
+        return withLines(orders);
+    }
+    public List<Order> orderPage(long memberId, int page) {
+        return withLines(repository.findAllByMember_IdOrderByIdDesc(memberId, PageRequest.of(validPage(page), 30)));
+    }
+    private static int validPage(int page) {
+        if (page < 0) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"ページ番号をご確認ください。");
+        return page;
+    }
+    private List<Order> withLines(List<OrderEntity> orders) {
         if(orders.isEmpty()) return List.of();
         // One query for all line snapshots, rather than one additional query per order.
         Map<Long,List<OrderLineView>> grouped=items.findLines(orders.stream().map(OrderEntity::getId).toList())
@@ -76,7 +100,12 @@ public class OrderService {
             if(!Objects.equals(old.getCouponEventId(),body.couponEventId()) || old.getPointsUsed()!=body.pointsUsed() || !old.getRecipient().equals(body.recipient().trim()) ||
                 !old.getPhone().equals(body.phone()) || !old.getAddress().equals(body.address().trim()) || !old.getPaymentMethod().equals(body.paymentMethod()))
                 throw new ResponseStatusException(HttpStatus.CONFLICT,"同じ注文リクエストで内容を変更することはできません。");
-            return view(old,lines(old.getId()));
+            var previousLines = lines(old.getId());
+            if (body.confirmation() != null) body.confirmation().verify(previousLines, old.getCouponDiscount());
+            return view(old, previousLines);
+        }
+        if (member.getBlacklistReason() != null) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,"現在このアカウントでは新規注文をご利用いただけません。");
         }
         var cart=carts.list(memberId); // Scalar DTOs: no stale ProductEntity is loaded before locking.
         if(cart.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"カートは空です。");
@@ -94,6 +123,7 @@ public class OrderService {
         long discount = body.couponEventId() == null ? 0 : Math.min(subtotal, events.discount(memberId, body.couponEventId()));
         if (body.couponEventId() != null && discount == 0)
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"この注文にはクーポンを利用できません。");
+        if (body.confirmation() != null) body.confirmation().verify(snapshots, discount);
         if(body.pointsUsed()>Math.max(0,member.getPoints()) || body.pointsUsed()>subtotal-discount)
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"利用可能なポイントまたは商品金額を超えています。");
         long paid=subtotal-discount-body.pointsUsed();
@@ -178,7 +208,8 @@ public class OrderService {
         entry.setMember(member);entry.setOrder(order);entry.setKind(kind);entry.setAmount(amount);entry.setBalanceAfter(balance);
         ledger.save(entry);
     }
-    public List<PointEntry> points(long memberId) {
+    public List<PointEntry> points(long memberId) { return points(memberId, 0); }
+    public List<PointEntry> points(long memberId, int page) {
         return sql.query("""
             SELECT id, order_id, kind, amount, balance_after, event_at FROM (
                 SELECT id, order_id, kind, amount, balance_after, created_at AS event_at
@@ -188,10 +219,10 @@ public class OrderService {
                 FROM mall_returns r JOIN mall_order_items i ON i.id = r.order_item_id
                 JOIN mall_orders o ON o.id = i.order_id
                 WHERE o.member_id = ? AND r.status = 'APPROVED' AND (r.restored_points <> 0 OR r.revoked_points <> 0)
-            ) history ORDER BY event_at DESC, id DESC
+            ) history ORDER BY event_at DESC, id DESC OFFSET ? ROWS FETCH NEXT 30 ROWS ONLY
             """, (rs, row) -> new PointEntry(rs.getLong("id"), rs.getLong("order_id"), rs.getString("kind"),
                 rs.getLong("amount"), rs.getLong("balance_after"),
-                rs.getTimestamp("event_at").toLocalDateTime().toString()), memberId, memberId);
+                rs.getTimestamp("event_at").toLocalDateTime().toString()), memberId, memberId, 30L * validPage(page));
     }
     private static Order view(OrderEntity order,List<Line> lines) {
         return new Order(order.getId(),order.getStatus(),order.getSubtotal(),order.getPointsUsed(),order.getAmountPaid(),

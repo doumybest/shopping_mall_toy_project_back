@@ -33,14 +33,24 @@ public class ProductService {
     public Product create(Edit body) {
         ProductEntity product=new ProductEntity();
         apply(product,body);
+        product.setStock(body.stock());
         product.setActive(1);
         return view(repository.saveAndFlush(product));
     }
     @Transactional
     public Product update(long id,Edit body) {
+        return update(id, body, null);
+    }
+    @Transactional
+    public Product update(long id, Edit body, Integer originalStock) {
         ProductEntity product=lockEntity(id);
         if(product.getActive()!=1) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"販売終了の商品です。");
-        apply(product,body); // Managed entity changes are persisted by dirty checking on commit.
+        int currentStock = product.getStock();
+        boolean changingStock = originalStock != null && originalStock != body.stock();
+        if (changingStock && originalStock != currentStock)
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"在庫が変更されました。商品を再読み込みしてください。");
+        apply(product,body);
+        if (originalStock == null || changingStock) product.setStock(body.stock());
         return view(product);
     }
     @Transactional
@@ -53,7 +63,6 @@ public class ProductService {
         product.refreshSearchText();
         product.setEmoji(body.emoji());
         product.setImageUrl(body.imageUrl());
-        product.setStock(body.stock());
     }
     @Transactional
     public void backfillSearchText() {

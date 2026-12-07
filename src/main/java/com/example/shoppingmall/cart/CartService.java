@@ -26,6 +26,7 @@ public class CartService {
         this.members=members;
         this.products=products;
     }
+    public long count(long memberId) { return cartRepository.countUnits(memberId); }
     public List<Item> list(long memberId) { return cartRepository.findRows(memberId).stream().map(CartRow::toItem).toList(); }
     @Transactional
     public void put(long memberId,Change body) {

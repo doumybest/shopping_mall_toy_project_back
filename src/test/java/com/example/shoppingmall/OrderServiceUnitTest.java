@@ -112,6 +112,7 @@ class OrderServiceUnitTest {
     @DisplayName("異常系｜空のカートを注文できない")
     void denyEmptyCart() throws Exception {
         // 前提
+        member(0);
         when(carts.list(MEMBER)).thenReturn(List.of());
 
         // 操作

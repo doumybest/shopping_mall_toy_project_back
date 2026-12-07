@@ -13,6 +13,7 @@ public class CartController {
     private final MemberService members;
     public CartController(CartService carts,MemberService members) { this.carts=carts; this.members=members; }
     private long id(Authentication auth) { return members.current(auth).id(); }
+    @GetMapping("/api/cart/count") long count(Authentication auth) { return carts.count(id(auth)); }
     @GetMapping("/api/cart") List<CartService.Item> cart(Authentication auth) { return carts.list(id(auth)); }
     @PutMapping("/api/cart") void put(Authentication auth,@Valid @RequestBody CartService.Change body) { carts.put(id(auth),body); }
     @DeleteMapping("/api/cart/{productId}") void remove(Authentication auth,@PathVariable long productId) { carts.remove(id(auth),productId); }

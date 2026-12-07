@@ -115,6 +115,103 @@ class ShoppingMallIntegrationTest {
         assertThat(admin.send("PUT", shipping, Map.of("shippingStatus", "DELIVERED"), true).statusCode()).isEqualTo(200);
     }
 
+    @Test void supportThreadsKeepMessagesPrivateAndAllowAdministratorReplies() throws Exception {
+        var guest = new Browser();
+        assertThat(guest.send("GET", "/api/support/faq", null, false).statusCode()).isEqualTo(200);
+        String threads = "/api/support/threads";
+        assertThat(guest.send("GET", threads, null, false).statusCode()).isEqualTo(401);
+
+        var customer = signIn(member().email(), PASSWORD);
+        var other = signIn(member().email(), PASSWORD);
+        var admin = signIn("admin@test.example", "TestAdmin!12345");
+        String inbox = "/api/admin/support/threads";
+        long firstThread = 0;
+        for (String kind : List.of("INQUIRY", "CHAT")) {
+            var draft = Map.of("kind", kind, "subject", "配送の質問", "message", "発送日はいつですか？");
+            assertThat(customer.send("POST", threads, draft, false).statusCode()).isEqualTo(403);
+            var created = customer.send("POST", threads, draft, true);
+            assertThat(created.statusCode()).isEqualTo(201);
+            long id = json.readTree(created.body()).get("id").asLong();
+            if (firstThread == 0) firstThread = id;
+            String suffix = "/" + id + "/messages";
+            assertThat(other.send("GET", threads + suffix, null, false).statusCode()).isEqualTo(404);
+            assertThat(other.send("POST", threads + suffix, Map.of("message", "第三者"), true).statusCode()).isEqualTo(404);
+            assertThat(customer.send("GET", inbox, null, false).statusCode()).isEqualTo(403);
+            assertThat(admin.send("GET", inbox, null, false).body()).contains("配送の質問", kind);
+            var first = customer.send("GET", threads + suffix, null, false);
+            assertThat(first.statusCode()).isEqualTo(200);
+            long cursor = json.readTree(first.body()).get(0).get("id").asLong();
+            var answer = Map.of("message", "明日発送予定です。");
+            assertThat(admin.send("POST", inbox + suffix, answer, false).statusCode()).isEqualTo(403);
+            assertThat(admin.send("POST", inbox + suffix, answer, true).statusCode()).isEqualTo(204);
+            var next = customer.send("GET", threads + suffix + "?after=" + cursor, null, false);
+            assertThat(next.statusCode()).isEqualTo(200);
+            assertThat(next.body()).contains("明日発送予定です。", "\"fromAdmin\":true").doesNotContain("発送日はいつですか？");
+            var latest = json.readTree(admin.send("GET", inbox, null, false).body()).get(0);
+            assertThat(latest.get("awaitingReply").asBoolean()).isFalse();
+        }
+        assertThat(customer.send("POST", threads + "/" + firstThread + "/messages",
+            Map.of("message","追加の質問"), true).statusCode()).isEqualTo(204);
+        var reopened = json.readTree(admin.send("GET", inbox, null, false).body()).get(0);
+        assertThat(reopened.get("id").asLong()).isEqualTo(firstThread);
+        assertThat(reopened.get("awaitingReply").asBoolean()).isTrue();
+    }
+
+    @Test void blacklistStopsOnlyNewPurchasesAndPreservesPurchaseHistory() throws Exception {
+        var member = member();
+        var buyer = signIn(member.email(), PASSWORD);
+        var admin = signIn("admin@test.example", "TestAdmin!12345");
+        var product = product(1000, 3);
+        carts.put(member.id(), new CartService.Change(product.id(), 1));
+        var previous = checkout(0);
+        var order = orders.checkout(member.id(), previous);
+        var list = "/api/admin/members";
+        var history = list + "/" + member.id() + "/orders";
+        var restriction = list + "/" + member.id() + "/blacklist";
+        assertThat(buyer.send("GET", history, null, false).statusCode()).isEqualTo(403);
+        var purchaseHistory = admin.send("GET", history, null, false);
+        assertThat(purchaseHistory.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(purchaseHistory.body()).get(0).get("id").asLong()).isEqualTo(order.id());
+        var block = Map.of("blocked", true, "reason", "管理者確認");
+        assertThat(admin.send("PUT", restriction, block, false).statusCode()).isEqualTo(403);
+        assertThat(buyer.send("PUT", restriction, block, true).statusCode()).isEqualTo(403);
+        assertThat(admin.send("PUT", restriction, Map.of("blocked", true), true).statusCode()).isEqualTo(400);
+        assertThat(admin.send("PUT", restriction, block, true).statusCode()).isEqualTo(204);
+        var listed = admin.send("GET", list + "?blockedOnly=true&search=" + URLEncoder.encode(member.email(), java.nio.charset.StandardCharsets.UTF_8), null, false);
+        assertThat(listed.statusCode()).isEqualTo(200);
+        assertThat(listed.body()).contains(member.email(), "管理者確認");
+        assertThat(orders.checkout(member.id(), previous).id()).isEqualTo(order.id());
+        carts.put(member.id(), new CartService.Change(product.id(), 1));
+        var draft = checkout(0);
+        var next = new OrderService.Checkout(draft.requestKey(),0,draft.recipient(),draft.phone(),draft.address(),draft.paymentMethod(),null,
+            new OrderService.Confirmation(List.of(new OrderService.ConfirmedItem(product.id(),1000,1)),0));
+        assertThat(buyer.send("POST", "/api/orders/checkout", next, true).statusCode()).isEqualTo(403);
+        assertThat(carts.list(member.id())).hasSize(1);
+        assertThat(products.findById(product.id()).stock()).isEqualTo(2);
+        assertThat(orders.list(member.id())).hasSize(1);
+        assertThat(admin.send("PUT", restriction, Map.of("blocked", false), true).statusCode()).isEqualTo(204);
+        assertThat(buyer.send("POST", "/api/orders/checkout", next, true).statusCode()).isEqualTo(200);
+        assertThat(orders.list(member.id())).hasSize(2);
+        products.update(product.id(), new ProductService.Edit("変更","分類",1200,"説明","📦","",3),3);
+        assertThat(products.findById(product.id()).stock()).isEqualTo(1);
+        carts.put(member.id(), new CartService.Change(product.id(), 1));
+        assertThatThrownBy(() -> products.update(product.id(), new ProductService.Edit("変更","分類",1200,"説明","📦","",5),3))
+            .isInstanceOfSatisfying(ResponseStatusException.class, ex -> assertThat(ex.getStatusCode().value()).isEqualTo(409));
+        assertThat(admin.send("GET", history + "?page=1", null, false).body()).isEqualTo("[]");
+        var stale = new OrderService.Checkout(UUID.randomUUID().toString(),0,draft.recipient(),draft.phone(),draft.address(),draft.paymentMethod(),null,next.confirmation());
+        assertThat(buyer.send("POST", "/api/orders/checkout", stale, true).statusCode()).isEqualTo(409);
+        assertThat(orders.list(member.id())).hasSize(2);
+        assertThat(purchaseHistory.body()).doesNotContain("\"recipient\"", "\"phone\"", "\"address\"");
+    }
+
+    private Browser signIn(String email, String password) throws Exception {
+        var browser = new Browser();
+        browser.csrf();
+        assertThat(browser.login(email, password).statusCode()).isEqualTo(200);
+        browser.csrf();
+        return browser;
+    }
+
     @Test void purchasePersistsSnapshotPaymentStockAndPoints() {
         var member=member(); var product=product(18000,10);
         carts.put(member.id(),new CartService.Change(product.id(),2));
@@ -256,7 +353,7 @@ class ShoppingMallIntegrationTest {
         var admin=new Browser();admin.csrf();assertThat(admin.login("admin@test.example","TestAdmin!12345").statusCode()).isEqualTo(200);admin.csrf();
         var response=admin.send("POST","/api/admin/products",edit,true);assertThat(response.statusCode()).isEqualTo(200);
         long productId=json.readTree(response.body()).get("id").asLong();
-        assertThat(admin.send("PUT","/api/admin/products/"+productId,edit,true).statusCode()).isEqualTo(200);
+        assertThat(admin.send("PUT","/api/admin/products/"+productId+"?originalStock="+edit.get("stock"),edit,true).statusCode()).isEqualTo(200);
         assertThat(admin.send("DELETE","/api/admin/products/"+productId,null,true).statusCode()).isEqualTo(200);
         assertThat(guest.send("POST","/api/auth/logout",null,true).statusCode()).isEqualTo(204);
         assertThat(guest.send("GET","/api/auth/me",null,false).statusCode()).isEqualTo(401);
