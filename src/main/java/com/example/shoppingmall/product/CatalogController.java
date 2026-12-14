@@ -72,11 +72,59 @@ public class CatalogController {
             parameters.put("max", max);
         }
 
-        long total = Objects.requireNonNull(sql.queryForObject("SELECT COUNT(*)" + where, parameters, Long.class));
+        // A short first page already gives the exact total.
         parameters.put("offset", (long) page * SIZE);
-        List<Product> products = sql.query("SELECT *" + where + " ORDER BY " + order
+        List<Product> products = sql.query("SELECT id,name,category,price,description,emoji,image_url,stock,active" + where + " ORDER BY " + order
             + " OFFSET :offset ROWS FETCH NEXT 24 ROWS ONLY", parameters, PRODUCT);
+        long total = page == 0 && products.size() < SIZE ? products.size()
+            : Objects.requireNonNull(sql.queryForObject("SELECT COUNT(*)" + where, parameters, Long.class));
         return new ProductPage(products, total);
+    }
+
+    @GetMapping("/api/products/recent")
+    List<Product> recent(@RequestParam List<Long> ids) {
+        if (ids.isEmpty() || ids.size()>12) throw new ResponseStatusException(BAD_REQUEST);
+        return sql.query("SELECT id,name,category,price,description,emoji,image_url,stock,active FROM mall_products WHERE active=1 AND id IN (:ids)",
+            Map.of("ids",ids), PRODUCT).stream().sorted(Comparator.comparingInt(p -> ids.indexOf(p.id()))).toList();
+    }
+
+    @GetMapping("/api/products/{id}/options")
+    List<Product> options(@PathVariable long id) {
+        return sql.query("""
+            SELECT p.id,p.name,p.category,p.price,p.description,p.emoji,p.image_url,p.stock,p.active
+            FROM mall_products p JOIN mall_products s ON (p.id=COALESCE(s.variant_root,s.id)
+                OR p.variant_root=COALESCE(s.variant_root,s.id))
+            WHERE s.id=:id AND s.active=1 AND p.active=1 ORDER BY p.id
+            """,Map.of("id",id),PRODUCT);
+    }
+
+    @GetMapping("/api/products/{id}/similar")
+    List<Product> similar(@PathVariable long id) {
+        return sql.query("""
+            SELECT p.id,p.name,p.category,p.price,p.description,p.emoji,p.image_url,p.stock,p.active
+            FROM mall_products p JOIN mall_products s ON p.category=s.category
+            WHERE s.id=:id AND s.active=1 AND p.active=1 AND p.stock>0
+              AND COALESCE(p.variant_root,p.id)<>COALESCE(s.variant_root,s.id)
+            ORDER BY ABS(p.price-s.price),p.id DESC FETCH FIRST 10 ROWS ONLY
+            """,Map.of("id",id),PRODUCT);
+    }
+
+    public record Movement(long id,String name,String reason,int previous,int next,Long orderId,String createdAt) {}
+
+    @GetMapping("/api/admin/stock-log")
+    List<Movement> movements(@RequestParam(required=false) Long productId,
+                             @RequestParam(defaultValue="9223372036854775807") long before) {
+        var args=new HashMap<String,Object>();
+        args.put("before",before);
+        args.put("product",productId);
+        return sql.query("""
+            SELECT l.*,p.name FROM mall_stock_log l JOIN mall_products p ON p.id=l.product_id
+            WHERE l.id < :before
+            """ + (productId==null ? "" : " AND l.product_id=:product ")
+            + " ORDER BY l.id DESC FETCH FIRST 50 ROWS ONLY",args,
+            (r,i)->new Movement(r.getLong("id"),r.getString("name"),r.getString("reason"),
+                r.getInt("before_qty"),r.getInt("after_qty"),r.getObject("order_id")==null?null:r.getLong("order_id"),
+                r.getTimestamp("created_at").toLocalDateTime().toString()));
     }
 
     @GetMapping("/api/products/{id}/related")

@@ -140,7 +140,7 @@ public class OrderService {
             OrderItemEntity item=new OrderItemEntity();
             item.setOrder(order);item.setProduct(product);item.setProductName(line.name());item.setUnitPrice(line.unitPrice());item.setQuantity(line.quantity());
             items.save(item);
-            product.setStock(product.getStock()-line.quantity());
+            products.changeStock(product,Math.subtractExact(product.getStock(),line.quantity()),"SALE",order.getId());
         }
         payment(order,"PAYMENT",paid,"mock-payment-"+order.getId());
         long balance=member.getPoints();
@@ -161,7 +161,7 @@ public class OrderService {
             throw new ResponseStatusException(HttpStatus.CONFLICT,"発送後の注文はキャンセルできません。");
         for(Line line:snapshots) {
             ProductEntity product=products.lockEntity(line.productId());
-            product.setStock(product.getStock()+line.quantity());
+            products.changeStock(product,Math.addExact(product.getStock(),line.quantity()),"CANCEL",order.getId());
         }
         order.setStatus("CANCELLED");order.setCancelledAt(LocalDateTime.now());
         payment(order,"REFUND",order.getAmountPaid(),"mock-refund-"+id);

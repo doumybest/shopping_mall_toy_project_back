@@ -8,6 +8,12 @@ import org.hibernate.type.SqlTypes;
 @Entity
 @Table(name="mall_products")
 public class ProductEntity extends BaseEntity {
+    @JdbcTypeCode(SqlTypes.NUMERIC)
+    @Column(name="variant_root", precision=19, scale=0)
+    private Long variantRoot;
+    public Long rootId() { return variantRoot == null ? getId() : variantRoot; }
+    public void setVariantRoot(Long id) { variantRoot = id; }
+
     @Column(name="name", length=120, nullable=false)
     private String name;
 

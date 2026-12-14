@@ -49,6 +49,11 @@ class OrderServiceUnitTest {
         product.setName("カメラ");
         product.setPrice(1000);
         product.setStock(stock);
+        doAnswer(call -> {
+            ProductEntity target = call.getArgument(0);
+            target.setStock(call.getArgument(1));
+            return null;
+        }).when(products).changeStock(any(),anyInt(),anyString(),any());
         when(products.lockEntity(PRODUCT)).thenReturn(product);
         return product;
     }

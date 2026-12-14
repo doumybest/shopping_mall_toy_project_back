@@ -27,28 +27,31 @@ public class EventService {
     public record EventInput(@NotBlank @Size(max = 100) String title,
         @NotBlank @Size(max = 500) String description, @NotNull LocalDateTime startsAt,
         @NotNull LocalDateTime endsAt, @Min(0) @Max(1000000) long discount, boolean enabled,
-        @Size(max = MAX_IMAGE_DATA_LENGTH) String imageData) {
+        @Size(max = MAX_IMAGE_DATA_LENGTH) String imageData, @Min(0) @Max(1000000) int issueLimit) {
+        public EventInput(String title,String description,LocalDateTime startsAt,LocalDateTime endsAt,long discount,boolean enabled,String imageData) {
+            this(title,description,startsAt,endsAt,discount,enabled,imageData,0);
+        }
         public EventInput(String title, String description, LocalDateTime startsAt, LocalDateTime endsAt, long discount, boolean enabled) {
             this(title, description, startsAt, endsAt, discount, enabled, null);
         }
     }
     public record Event(long id, String title, String description, LocalDateTime startsAt,
-        LocalDateTime endsAt, long discount, boolean enabled, boolean hasImage) {}
-    public record Banner(long id, String title, String description, LocalDateTime endsAt, long discount, boolean hasImage) {}
+        LocalDateTime endsAt, long discount, boolean enabled, boolean hasImage, int issueLimit) {}
+    public record Banner(long id, String title, String description, LocalDateTime endsAt, long discount, boolean hasImage, int issueLimit, int issued) {}
     public record Coupon(long eventId, String title, LocalDateTime expiresAt, long discount) {}
     public record EventImage(String mediaType, byte[] bytes) {}
 
     private static final String ACTIVE = "deleted_at IS NULL AND enabled = 1 AND starts_at <= ? AND ends_at > ?";
     private static final String IMAGE_FLAG = "CASE WHEN image_data IS NULL THEN 0 ELSE 1 END AS has_image";
-    private static final String BANNERS = "SELECT id, title, description, ends_at, discount, " + IMAGE_FLAG
+    private static final String BANNERS = "SELECT id, title, description, ends_at, discount, issue_limit, (SELECT COUNT(*) FROM mall_event_coupons c WHERE c.event_id=mall_events.id) issued, " + IMAGE_FLAG
         + " FROM mall_events WHERE " + ACTIVE;
     private static final RowMapper<Event> EVENT = (row, index) -> new Event(
         row.getLong("id"), row.getString("title"), row.getString("description"),
         row.getTimestamp("starts_at").toLocalDateTime(), row.getTimestamp("ends_at").toLocalDateTime(),
-        row.getLong("discount"), row.getInt("enabled") == 1, row.getInt("has_image") == 1);
+        row.getLong("discount"), row.getInt("enabled") == 1, row.getInt("has_image") == 1, row.getInt("issue_limit"));
     private static final RowMapper<Banner> BANNER = (row, index) -> new Banner(
         row.getLong("id"), row.getString("title"), row.getString("description"),
-        row.getTimestamp("ends_at").toLocalDateTime(), row.getLong("discount"), row.getInt("has_image") == 1);
+        row.getTimestamp("ends_at").toLocalDateTime(), row.getLong("discount"), row.getInt("has_image") == 1, row.getInt("issue_limit"), row.getInt("issued"));
     private static final String AVAILABLE = """
         SELECT e.id, e.title, e.ends_at, c.discount
         FROM mall_event_coupons c JOIN mall_events e ON e.id = c.event_id
@@ -69,7 +72,7 @@ public class EventService {
     }
 
     public List<Event> list() {
-        return jdbc.query("SELECT id, title, description, starts_at, ends_at, discount, enabled, "
+        return jdbc.query("SELECT id, title, description, starts_at, ends_at, discount, enabled, issue_limit, "
             + IMAGE_FLAG + " FROM mall_events WHERE deleted_at IS NULL ORDER BY id DESC", EVENT);
     }
 
@@ -105,22 +108,27 @@ public class EventService {
         if (id == null) {
             jdbc.update(connection -> {
                 var statement = connection.prepareStatement("""
-                    INSERT INTO mall_events (title, description, starts_at, ends_at, discount, enabled, image_data)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO mall_events (title, description, starts_at, ends_at, discount, enabled, image_data, issue_limit)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """);
                 bindEvent(statement, input);
                 bindImage(statement, 7, image);
+                statement.setInt(8,input.issueLimit());
                 return statement;
             });
             return;
         }
+        lockEvent(id);
+        if (input.issueLimit()>0 && issued(id)>input.issueLimit())
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"発行済み枚数を下回る上限は設定できません。");
         int changed = jdbc.update(connection -> {
             var statement = connection.prepareStatement("""
-                UPDATE mall_events SET title = ?, description = ?, starts_at = ?, ends_at = ?, discount = ?, enabled = ?
+                UPDATE mall_events SET title = ?, description = ?, starts_at = ?, ends_at = ?, discount = ?, enabled = ?, issue_limit = ?
                 """ + (image == null ? "" : ", image_data = ? ") + " WHERE id = ? AND deleted_at IS NULL");
             bindEvent(statement, input);
-            if (image != null) bindImage(statement, 7, image);
-            statement.setLong(image == null ? 7 : 8, id);
+            statement.setInt(7,input.issueLimit());
+            if (image != null) bindImage(statement, 8, image);
+            statement.setLong(image == null ? 8 : 9, id);
             return statement;
         });
         if (changed == 0) throw notFound();
@@ -175,6 +183,15 @@ public class EventService {
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "JPEG・PNG・WebP の画像を512 KB以内で選択してください。");
     }
 
+    private int lockEvent(long id) {
+        return jdbc.queryForList("SELECT issue_limit FROM mall_events WHERE id=? FOR UPDATE",Integer.class,id)
+            .stream().findFirst().orElse(0);
+    }
+
+    private int issued(long id) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM mall_event_coupons WHERE event_id=?",Integer.class,id);
+    }
+
     @Transactional
     public void claim(long memberId, long eventId) {
         members.lockEntity(memberId);
@@ -183,8 +200,11 @@ public class EventService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "このクーポンはすでに受け取り済みです。");
         }
 
+        int limit=lockEvent(eventId);
+        if (limit>0 && issued(eventId)>=limit)
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"先着クーポンの配布は終了しました。");
         var now = now();
-        int inserted = jdbc.update("""
+        int inserted = jdbc.update ("""
             INSERT INTO mall_event_coupons (member_id, event_id, discount)
             SELECT ?, id, discount FROM mall_events
             WHERE id = ? AND deleted_at IS NULL AND enabled = 1 AND starts_at <= ? AND ends_at > ? AND discount > 0

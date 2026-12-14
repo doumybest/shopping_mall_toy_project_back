@@ -31,11 +31,24 @@ public class ProductService {
     }
     @Transactional
     public Product create(Edit body) {
+        return create(body, null);
+    }
+
+    @Transactional
+    public Product create(Edit body, Long variantOf) {
         ProductEntity product=new ProductEntity();
         apply(product,body);
+        if (variantOf != null) {
+            var source = lockEntity(variantOf);
+            if (source.getActive()!=1 || source.getName().equals(body.name().trim()))
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"販売中の商品を選び、商品名に色やサイズを含めてください。");
+            product.setVariantRoot(source.rootId());
+        }
         product.setStock(body.stock());
         product.setActive(1);
-        return view(repository.saveAndFlush(product));
+        var saved = repository.saveAndFlush(product);
+        repository.logStock(saved.getId(),"CREATE",0,saved.getStock(),null);
+        return view(saved);
     }
     @Transactional
     public Product update(long id,Edit body) {
@@ -50,9 +63,18 @@ public class ProductService {
         if (changingStock && originalStock != currentStock)
             throw new ResponseStatusException(HttpStatus.CONFLICT,"在庫が変更されました。商品を再読み込みしてください。");
         apply(product,body);
-        if (originalStock == null || changingStock) product.setStock(body.stock());
+        if (originalStock == null || changingStock) changeStock(product,body.stock(),"ADJUST",null);
         return view(product);
     }
+    // Existing products must be locked by the caller in this transaction.
+    @Transactional(propagation=Propagation.MANDATORY)
+    public void changeStock(ProductEntity product,int next,String reason,Long orderId) {
+        if (next < 0) throw new ResponseStatusException(HttpStatus.CONFLICT,"在庫不足です。");
+        if (next == product.getStock()) return;
+        repository.logStock(product.getId(),reason,product.getStock(),next,orderId);
+        product.setStock(next);
+    }
+
     @Transactional
     public void delete(long id) { lockEntity(id).setActive(0); }
     private static void apply(ProductEntity product,Edit body) {

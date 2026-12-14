@@ -14,7 +14,7 @@ import static org.springframework.http.HttpStatus.BAD_REQUEST;
 public class SalesController {
     public record Day(LocalDate date, long orders, long paid, long refunds) {}
     public record TopProduct(long productId, String name, long quantity) {}
-    public record Sales(List<Day> days, List<TopProduct> topProducts) {}
+    public record Sales(List<Day> days, List<TopProduct> topProducts, long previousNet) {}
     private final NamedParameterJdbcTemplate sql;
 
     public SalesController(NamedParameterJdbcTemplate sql) { this.sql = sql; }
@@ -38,7 +38,7 @@ public class SalesController {
                 SELECT TRUNC(resolved_at), 0, 0, refund_amount
                 FROM mall_returns WHERE resolved_at >= :start AND resolved_at < :end AND status = 'APPROVED'
             ) events GROUP BY day_key ORDER BY day_key DESC
-            """, range, (rs, row) -> new Day(rs.getDate("day_key").toLocalDate(), rs.getLong("orders"),
+            """, Map.of("start",Timestamp.valueOf(start.minusDays(days).atStartOfDay()),"end",range.get("end")), (rs, row) -> new Day(rs.getDate("day_key").toLocalDate(), rs.getLong("orders"),
                 rs.getLong("paid"), rs.getLong("refunded"))).stream()
                 .collect(Collectors.toMap(Day::date, Function.identity()));
         var daily = new ArrayList<Day>();
@@ -53,6 +53,8 @@ public class SalesController {
               AND NOT EXISTS (SELECT 1 FROM mall_returns r WHERE r.order_item_id = i.id AND r.status = 'APPROVED')
             GROUP BY p.id, p.name ORDER BY quantity DESC, p.id FETCH FIRST 5 ROWS ONLY
             """, range, (rs, row) -> new TopProduct(rs.getLong("id"), rs.getString("name"), rs.getLong("quantity")));
-        return new Sales(daily, top);
+        long previousNet = activity.values().stream().filter(d -> d.date().isBefore(start))
+            .mapToLong(d -> d.paid()-d.refunds()).sum();
+        return new Sales(daily, top, previousNet);
     }
 }

@@ -289,6 +289,70 @@ class ShoppingMallIntegrationTest {
             assertThat(members.byId(member.id()).points()).isZero();
         } finally { jdbc.execute("ALTER TABLE mall_payments DROP CONSTRAINT test_reject_amount"); }
     }
+    @Autowired com.example.shoppingmall.event.EventService events;
+
+    @Test void lastCouponHasOnlyOneWinner() throws Exception {
+        var a=member();
+        var b=member();
+        String title=UUID.randomUUID().toString();
+        var now=java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Tokyo"));
+        events.save(null,new com.example.shoppingmall.event.EventService.EventInput(
+            title,"先着",now.minusHours(1),now.plusHours(1),100,true,null,1));
+        long event=jdbc.queryForObject("SELECT id FROM mall_events WHERE title=?",Long.class,title);
+        var gate=new CyclicBarrier(2);
+        try(var pool=Executors.newFixedThreadPool(2)) {
+            var tasks=new ArrayList<Future<Integer>>();
+            for(var buyer:List.of(a,b)) tasks.add(pool.submit(()->{
+                gate.await(10,TimeUnit.SECONDS);
+                try { events.claim(buyer.id(),event); return 200; }
+                catch(ResponseStatusException ex) { return ex.getStatusCode().value(); }
+            }));
+            assertThat(List.of(tasks.get(0).get(),tasks.get(1).get())).containsExactlyInAnyOrder(200,409);
+            assertThat(events.detail(event).issued()).isEqualTo(1);
+        } finally { events.delete(event); }
+    }
+
+    @Test void addressBookIsPrivate() throws Exception {
+        var a=member();
+        var b=member();
+        var browser=new Browser();
+        browser.csrf();
+        browser.login(a.email(),PASSWORD);
+        browser.csrf();
+        var path="/api/addresses";
+        var body=Map.of("recipient","田中","phone","09012345678","address","東京都千代田区1","preferred",true);
+        assertThat(browser.send("POST",path,body,true).statusCode()).isEqualTo(200);
+        var list=json.readTree(browser.send("GET",path,null,false).body());
+        assertThat(list.get(0).path("preferred").asBoolean()).isTrue();
+        long id=list.get(0).path("id").asLong();
+        var other=new Browser();
+        other.csrf();
+        other.login(b.email(),PASSWORD);
+        other.csrf();
+        assertThat(other.send("GET",path,null,false).body()).isEqualTo("[]");
+        assertThat(other.send("DELETE",path+"/"+id,null,true).statusCode()).isEqualTo(404);
+        assertThat(browser.send("DELETE",path+"/"+id,null,true).statusCode()).isEqualTo(200);
+    }
+
+    @Test void optionsKeepIndependentBalancesAndLog() throws Exception {
+        var root=product(500,4);
+        var sku=products.create(new ProductService.Edit("Blue L","暮らし・雑貨",700,"Blue","x","",2),root.id());
+        var guest=new Browser();
+        assertThat(json.readTree(guest.send("GET","/api/products/"+sku.id()+"/options",null,false).body()).size()).isEqualTo(2);
+        assertThat(guest.send("GET","/api/products/"+sku.id()+"/similar",null,false).statusCode()).isEqualTo(200);
+        var recent=json.readTree(guest.send("GET","/api/products/recent?ids="+sku.id()+","+root.id(),null,false).body());
+        assertThat(recent.get(0).path("id").asLong()).isEqualTo(sku.id());
+        var buyer=member();
+        carts.put(buyer.id(),new CartService.Change(sku.id(),1));
+        var order=orders.checkout(buyer.id(),checkout(0));
+        assertThat(order.amountPaid()).isEqualTo(700);
+        assertThat(products.findById(root.id()).stock()).isEqualTo(4);
+        assertThat(products.findById(sku.id()).stock()).isEqualTo(1);
+        orders.cancel(buyer.id(),order.id());
+        assertThat(jdbc.queryForList("SELECT reason FROM mall_stock_log WHERE product_id=? ORDER BY id",String.class,sku.id()))
+            .containsExactly("CREATE","SALE","CANCEL");
+    }
+
     @Test void concurrentBuyersCannotOversellLastItem() throws Exception {
         var a=member();var b=member();var product=product(1000,1);
         carts.put(a.id(),new CartService.Change(product.id(),1));carts.put(b.id(),new CartService.Change(product.id(),1));

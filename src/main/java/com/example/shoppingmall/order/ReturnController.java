@@ -112,7 +112,7 @@ public class ReturnController {
                     }
                     revoked = share(order.getPointsEarned(), before, after, order.getSubtotal());
                     var product = products.lockEntity(line.productId());
-                    product.setStock(Math.addExact(product.getStock(), line.quantity()));
+                    products.changeStock(product,Math.addExact(product.getStock(), line.quantity()),"RETURN",order.getId());
                     break;
                 }
                 before = after;
