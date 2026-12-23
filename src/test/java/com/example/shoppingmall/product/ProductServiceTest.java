@@ -61,7 +61,9 @@ class ProductServiceTest {
         when(repository.findLockedById(1L)).thenReturn(Optional.of(product));
 
         // 操作
-        var result = service.update(1L, INPUT);
+        product.setStock(8);
+        assertThatThrownBy(() -> service.update(1L, INPUT)).isInstanceOf(ResponseStatusException.class);
+        var result = service.update(1L, new ProductService.Edit("変更", "分類", 3000, "説明", "x", "", null));
         service.delete(1L);
 
         // 期待結果

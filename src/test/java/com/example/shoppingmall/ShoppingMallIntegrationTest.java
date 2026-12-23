@@ -192,11 +192,11 @@ class ShoppingMallIntegrationTest {
         assertThat(admin.send("PUT", restriction, Map.of("blocked", false), true).statusCode()).isEqualTo(204);
         assertThat(buyer.send("POST", "/api/orders/checkout", next, true).statusCode()).isEqualTo(200);
         assertThat(orders.list(member.id())).hasSize(2);
-        products.update(product.id(), new ProductService.Edit("変更","分類",1200,"説明","📦","",3),3);
+        products.update(product.id(), new ProductService.Edit("変更","分類",1200,"説明","📦","",null));
         assertThat(products.findById(product.id()).stock()).isEqualTo(1);
         carts.put(member.id(), new CartService.Change(product.id(), 1));
-        assertThatThrownBy(() -> products.update(product.id(), new ProductService.Edit("変更","分類",1200,"説明","📦","",5),3))
-            .isInstanceOfSatisfying(ResponseStatusException.class, ex -> assertThat(ex.getStatusCode().value()).isEqualTo(409));
+        assertThatThrownBy(() -> products.update(product.id(), new ProductService.Edit("変更","分類",1200,"説明","📦","",5)))
+            .isInstanceOfSatisfying(ResponseStatusException.class, ex -> assertThat(ex.getStatusCode().value()).isEqualTo(400));
         assertThat(admin.send("GET", history + "?page=1", null, false).body()).isEqualTo("[]");
         var stale = new OrderService.Checkout(UUID.randomUUID().toString(),0,draft.recipient(),draft.phone(),draft.address(),draft.paymentMethod(),null,next.confirmation());
         assertThat(buyer.send("POST", "/api/orders/checkout", stale, true).statusCode()).isEqualTo(409);
@@ -222,7 +222,7 @@ class ShoppingMallIntegrationTest {
         assertThat(products.findById(product.id()).stock()).isEqualTo(8);
         assertThat(carts.list(member.id())).isEmpty();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM mall_payments WHERE order_id=?",Integer.class,order.id())).isEqualTo(1);
-        products.update(product.id(),new ProductService.Edit("編集된 商品","ファッション",999,"새 설명","👜","",8));
+        products.update(product.id(),new ProductService.Edit("編集된 商品","ファッション",999,"새 설명","👜","",null));
         assertThat(orders.detail(member.id(),order.id()).items().getFirst().unitPrice()).isEqualTo(18000);
         assertThat(orders.detail(member.id(),order.id()).items().getFirst().name()).isEqualTo("테스트 商品");
     }
@@ -263,7 +263,7 @@ class ShoppingMallIntegrationTest {
         assertThatThrownBy(() -> orders.checkout(member.id(),checkout(1))).isInstanceOf(ResponseStatusException.class);
         assertThat(orders.list(member.id())).isEmpty();
         assertThat(products.findById(product.id()).stock()).isEqualTo(1);
-        products.update(product.id(),new ProductService.Edit("商品","暮らし・雑貨",1000,"설명","☕","",0));
+        movements.release(product.id(), 1);
         assertThatThrownBy(() -> orders.checkout(member.id(),checkout(0))).isInstanceOf(ResponseStatusException.class);
         assertThat(carts.list(member.id())).hasSize(1);
     }
@@ -417,7 +417,9 @@ class ShoppingMallIntegrationTest {
         var admin=new Browser();admin.csrf();assertThat(admin.login("admin@test.example","TestAdmin!12345").statusCode()).isEqualTo(200);admin.csrf();
         var response=admin.send("POST","/api/admin/products",edit,true);assertThat(response.statusCode()).isEqualTo(200);
         long productId=json.readTree(response.body()).get("id").asLong();
-        assertThat(admin.send("PUT","/api/admin/products/"+productId+"?originalStock="+edit.get("stock"),edit,true).statusCode()).isEqualTo(200);
+        var fields = new HashMap<String,Object>(edit);
+        fields.remove("stock");
+        assertThat(admin.send("PUT","/api/admin/products/"+productId,fields,true).statusCode()).isEqualTo(200);
         assertThat(admin.send("DELETE","/api/admin/products/"+productId,null,true).statusCode()).isEqualTo(200);
         assertThat(guest.send("POST","/api/auth/logout",null,true).statusCode()).isEqualTo(204);
         assertThat(guest.send("GET","/api/auth/me",null,false).statusCode()).isEqualTo(401);
@@ -500,7 +502,7 @@ class ShoppingMallIntegrationTest {
             """, "ＡＢＣ幅テスト", "幅テスト", "旧データのカメラ");
         products.backfillSearchText();
         var product = products.create(new ProductService.Edit("更新テスト", "幅テスト", 1000, "未更新", "x", "", 5));
-        products.update(product.id(), new ProductService.Edit("更新テスト", "幅テスト", 1000, "ｶﾒﾗ", "x", "", 5));
+        products.update(product.id(), new ProductService.Edit("更新テスト", "幅テスト", 1000, "ｶﾒﾗ", "x", "", null));
         var guest = new Browser();
         for (String keyword : List.of("カメラ", "ｶﾒﾗ")) {
             var result = guest.send("GET", "/api/products/catalog?search="
@@ -636,6 +638,127 @@ class ShoppingMallIntegrationTest {
         assertThat(retried.statusCode()).as(retried.body()).isEqualTo(200);
         assertThat(products.findById(product.id()).stock()).isEqualTo(3);
         assertThat(members.byId(buyer.id()).points()).isZero();
+    }
+
+    @Autowired StockMovementService movements;
+
+    @Test void receiptValidatesAccessQuantityAndActiveProduct() throws Exception {
+        var item = product(100, 999998);
+        var path = "/api/admin/products/" + item.id() + "/receipts";
+        var admin = authenticated("admin@test.example", "TestAdmin!12345");
+        var buyer = authenticated(member().email(), PASSWORD);
+        var input = Map.of("quantity", 2);
+        assertThat(buyer.send("POST", path, input, true).statusCode()).isEqualTo(403);
+        assertThat(admin.send("POST", path, input, false).statusCode()).isEqualTo(403);
+        for (var invalid : List.of(Map.of(), Map.of("quantity", 0), Map.of("quantity", -1),
+                Map.of("quantity", 1.5), Map.of("quantity", 1000001))) {
+            assertThat(admin.send("POST", path, invalid, true).statusCode()).isEqualTo(400);
+        }
+        var result = admin.send("POST", path, input, true);
+        assertThat(result.statusCode()).as(result.body()).isEqualTo(200);
+        assertThat(json.readTree(result.body()).get("next").asInt()).isEqualTo(1000000);
+        assertThat(admin.send("POST", path, input, true).statusCode()).isEqualTo(409);
+        assertThat(products.findById(item.id()).stock()).isEqualTo(1000000);
+        products.delete(item.id());
+        assertThat(admin.send("POST", path, input, true).statusCode()).isEqualTo(404);
+        assertThat(jdbc.queryForObject("""
+            SELECT count(*) FROM mall_stock_log WHERE product_id=? AND reason='RECEIPT'
+            AND before_qty=999998 AND after_qty=1000000 AND order_id IS NULL
+            """, Integer.class, item.id())).isOne();
+    }
+
+    @Test void receiptSerializesConcurrentAdditions() throws Exception {
+        long id = product(100, 2).id();
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            Callable<Integer> add = () -> { start.await(); return movements.receive(id, 3).next(); };
+            var first = pool.submit(add);
+            var second = pool.submit(add);
+            start.countDown();
+            assertThat(List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS)))
+                .containsExactlyInAnyOrder(5, 8);
+        }
+        assertThat(products.findById(id).stock()).isEqualTo(8);
+        assertThat(jdbc.queryForList("""
+            SELECT before_qty FROM mall_stock_log WHERE product_id=? AND reason='RECEIPT'
+            AND after_qty=before_qty+3 ORDER BY id
+            """, Integer.class, id)).containsExactly(2, 5);
+    }
+
+    @Test void receiptRollsBackWhenLogInsertFails() {
+        long id = product(100, 2).id();
+        jdbc.execute("ALTER TABLE mall_stock_log ADD CONSTRAINT test_receipt_fail CHECK (reason <> 'RECEIPT' OR product_id <> " + id + ")");
+        try {
+            assertThatThrownBy(() -> movements.receive(id, 3)).isInstanceOf(org.springframework.dao.DataAccessException.class);
+            assertThat(products.findById(id).stock()).isEqualTo(2);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM mall_stock_log WHERE product_id=?", Integer.class, id)).isOne();
+        } finally {
+            jdbc.execute("ALTER TABLE mall_stock_log DROP CONSTRAINT test_receipt_fail");
+        }
+    }
+
+    @Test void releaseEnforcesPermissionsAndPreservesStockOnInvalidEdits() throws Exception {
+        long id = product(100, 3).id();
+        String productPath = "/api/admin/products/" + id;
+        String path = productPath + "/releases";
+        var admin = authenticated("admin@test.example", "TestAdmin!12345");
+        var buyer = authenticated(member().email(), PASSWORD);
+        var input = Map.of("quantity", 3);
+        assertThat(buyer.send("POST", path, input, true).statusCode()).isEqualTo(403);
+        assertThat(admin.send("POST", path, input, false).statusCode()).isEqualTo(403);
+        for (var invalid : List.of(0, -1, 1.5, 1000001)) {
+            assertThat(admin.send("POST", path, Map.of("quantity", invalid), true).statusCode()).isEqualTo(400);
+        }
+        var edit = new ProductService.Edit("変更","分類",100,"説明","x","",99);
+        assertThat(admin.send("PUT", productPath + "?originalStock=3", edit, true).statusCode()).isEqualTo(400);
+        assertThat(products.findById(id).stock()).isEqualTo(3);
+        var response = admin.send("POST", path, input, true);
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        assertThat(json.readTree(response.body()).get("next").asInt()).isZero();
+        assertThat(admin.send("POST", path, input, true).statusCode()).isEqualTo(409);
+        assertThat(products.findById(id).stock()).isZero();
+        assertThat(jdbc.queryForObject("""
+            SELECT count(*) FROM mall_stock_log WHERE product_id=? AND reason='RELEASE'
+            AND before_qty=3 AND after_qty=0 AND order_id IS NULL
+            """, Integer.class, id)).isOne();
+        products.delete(id);
+        assertThat(admin.send("POST", path, input, true).statusCode()).isEqualTo(404);
+    }
+
+    @Test void releaseOnlyOnceWhenTwoRequestsCompeteForLastUnit() throws Exception {
+        long id = product(100, 1).id();
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            Callable<Integer> action = () -> {
+                start.await();
+                try {
+                    movements.release(id, 1);
+                    return 200;
+                } catch (ResponseStatusException ex) {
+                    return ex.getStatusCode().value();
+                }
+            };
+            var first = pool.submit(action);
+            var second = pool.submit(action);
+            start.countDown();
+            assertThat(List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS)))
+                .containsExactlyInAnyOrder(200, 409);
+        }
+        assertThat(products.findById(id).stock()).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM mall_stock_log WHERE product_id=? AND reason='RELEASE'",
+            Integer.class, id)).isOne();
+    }
+
+    @Test void releaseRollsBackWhenLogInsertFails() {
+        long id = product(100, 2).id();
+        jdbc.execute("ALTER TABLE mall_stock_log ADD CONSTRAINT test_release_fail CHECK (reason <> 'RELEASE' OR product_id <> " + id + ")");
+        try {
+            assertThatThrownBy(() -> movements.release(id, 1)).isInstanceOf(org.springframework.dao.DataAccessException.class);
+            assertThat(products.findById(id).stock()).isEqualTo(2);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM mall_stock_log WHERE product_id=?", Integer.class, id)).isOne();
+        } finally {
+            jdbc.execute("ALTER TABLE mall_stock_log DROP CONSTRAINT test_release_fail");
+        }
     }
 
     private Browser authenticated(String email, String password) throws Exception {

@@ -30,10 +30,10 @@
 
    CREATE USER mall IDENTIFIED BY "ReplaceWithYourOwnPassword"
      DEFAULT TABLESPACE users QUOTA 100M ON users;
-   GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE TO mall;
+   GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE, CREATE PROCEDURE TO mall;
    ```
 
-3. `mall` で同じ PDB に接続します。**新規環境**では [schema-oracle.sql](src/main/resources/db/schema-oracle.sql) を SQL Developer のスクリプト実行（F5）で一度実行します。初期スキーマには現行の定義が含まれます。 **新規インストールはこのファイルだけで完了します。** V11 までの全18テーブルを含むため、手順4は不要です。
+3. `mall` で同じ PDB に接続します。**新規環境**では [schema-oracle.sql](src/main/resources/db/schema-oracle.sql) を SQL Developer のスクリプト実行（F5）で一度実行します。初期スキーマには現行の定義が含まれます。 **新規インストールはこのファイルだけで完了します。** V13 までの全18テーブルと入出庫プロシージャを含むため、手順4は不要です。
 4. **既存環境**では、導入済みの変更を確認し、未適用で対象となる次の SQL をバージョン順に手動実行します。
 
    | SQL | 変更内容 |
@@ -47,8 +47,20 @@
    | [V9](src/main/resources/db/migrations/V9__catalog_search_oracle.sql) | 商品検索用の `search_text`。初回起動時に既存商品の検索テキストを生成します。 |
    | [V10](src/main/resources/db/migrations/V10__support_members_oracle.sql) | 問い合わせ・チャット、会員の購入制限理由 |
    | [V11](src/main/resources/db/migrations/V11__store_features_oracle.sql) | 商品オプション、先着枚数、配送先、入出庫履歴、検索用インデックス |
+   | [V12](src/main/resources/db/migrations/V12__receive_stock_oracle.sql) | 入庫用 PL/SQL プロシージャ MALL_RECEIVE_STOCK |
+   | [V13](src/main/resources/db/migrations/V13__release_stock_oracle.sql) | 出庫用 PL/SQL プロシージャ MALL_RELEASE_STOCK |
 
-**更新例**　V8 適用済みなら V9 → V10 → V11、V10 適用済みなら V11 のみを実行し、バックエンドを再起動します。既存 DB に初期スキーマを再実行しないでください。
+**既存環境の更新例**
+
+1. V11 適用済みなら V12 → V13、V12 適用済みなら V13 のみを実行します。V8 から更新する場合は先に V9 → V10 → V11 を適用します。既存 DB に初期スキーマを再実行しないでください。
+2. プロシージャ作成権限がなければ、同じ PDB に SYSTEM で接続して `GRANT CREATE PROCEDURE TO mall;` を実行します。
+3. `mall` で未適用のスクリプトを順に F5 で実行します。次の SQL で2件とも `VALID` であることを確認し、バックエンドを再起動します。
+
+```sql
+SELECT object_name, status FROM user_objects
+WHERE object_type = 'PROCEDURE'
+  AND object_name IN ('MALL_RECEIVE_STOCK', 'MALL_RELEASE_STOCK');
+```
 
 #### 起動時に列が見つからない場合
 
@@ -191,7 +203,9 @@ back/
     │   ├── java/com/example/shoppingmall/
     │   │   ├── ShoppingMallApplication.java   Spring Boot の起動クラス
     │   │   ├── auth/                        会員、認証、権限、メール認証、AddressController（配送先・郵便番号検索）
-    │   │   ├── product/                     商品管理、CatalogController（検索・ページング・推薦）、オプション・入出庫履歴
+    │   │   ├── product/                     商品管理、検索、オプション・入出庫履歴
+    │   │   │   ├── StockMovementController.java  管理者の入出庫 API と数量の検証
+    │   │   │   └── StockMovementService.java     Oracle プロシージャ呼び出し・H2 での入出庫処理
     │   │   ├── cart/                        カートとお気に入り
     │   │   ├── order/                       注文・決済・配送、ReturnController（返品）、SalesController（売上）
     │   │   ├── event/                       イベントと会員クーポン
@@ -212,7 +226,9 @@ back/
     │               ├── V8__product_returns_oracle.sql  返品テーブル・集計用インデックス
     │               ├── V9__catalog_search_oracle.sql   正規化済み検索列
     │               ├── V10__support_members_oracle.sql  相談履歴・購入制限
-    │               └── V11__store_features_oracle.sql   オプション・配送先・入出庫履歴・先着枚数・索引
+    │               ├── V11__store_features_oracle.sql   オプション・配送先・入出庫履歴・先着枚数・索引
+    │               ├── V12__receive_stock_oracle.sql    入庫プロシージャ
+    │               └── V13__release_stock_oracle.sql    出庫プロシージャ
     └── test/
         ├── java/com/example/shoppingmall/   単体・統合テスト
         │   └── ShoppingMallIntegrationTest.java  注文・在庫・クーポンの並行処理、配送先の認可
@@ -251,6 +267,9 @@ Oracle のデータを確認する場合は、SQL Developer で `mall` ユーザ
 
 ```sql
 SELECT id, name, price, stock, active FROM mall_products ORDER BY id;
+SELECT product_id, reason, before_qty, after_qty,
+       after_qty - before_qty AS change_qty, created_at
+FROM mall_stock_log ORDER BY id DESC FETCH FIRST 50 ROWS ONLY;
 SELECT id, member_id, status, shipping_status, subtotal, coupon_discount, points_used, amount_paid
 FROM mall_orders ORDER BY id DESC;
 SELECT order_id, kind, amount, balance_after
@@ -259,16 +278,22 @@ FROM mall_point_ledger ORDER BY id DESC;
 
 ## 実装済みの機能
 
+管理者は「商品」で初期在庫を登録し、登録後は[「在庫管理」タブ](https://github.com/doumybest/shopping_mall_toy_project_front#在庫管理)で入出庫を記録します。旧画面から商品更新時に在庫数を送ると HTTP 400 になるため、フロントエンドも併せて更新してください。
+
+手動の入庫（`RECEIPT`）と出庫（`RELEASE`）では `order_id` は NULL です。注文時の販売（`SALE`）と区別できます。各プロシージャは `SELECT ... FOR UPDATE` で対象行をロックし、在庫の更新と履歴の追加を同じトランザクションで実行します。確定とロールバックは Spring が担当します。H2 デモでは Java で同じ処理を行います。
+
 | 機能 | 実装内容 |
 | --- | --- |
 | メール認証と会員登録 | SMTP で6桁の確認コードを送信します。コードは5分間有効で、再送間隔は60秒、送信上限は1時間にメールアドレスあたり5回、送信元 IP あたり20回です。コード入力は送信ごとに最大5回です。確認後10分以内に、同じメールアドレスとブラウザーセッションで1回登録できます。 |
 | ログインと権限管理 | パスワードは BCrypt でハッシュ化します。セッションログイン、ログアウト、ログイン中の会員情報取得、CSRF 対策、一般会員と管理者のアクセス制御を実装しています。セッションはサーバーのメモリに保持されるため、再起動後は再ログインが必要です。 |
 | 検索・ページングと同時購入推薦 | 公開商品を商品名・説明、カテゴリー、価格範囲、在庫で絞り込み、24件単位で取得します。検索は全角・半角を正規化します。商品詳細では同じ注文で購入された販売中・在庫ありの商品を最大5件返します。 |
-| 商品閲覧と管理 | 販売中の商品を一覧・詳細で公開します。管理者は商品を登録し、価格や在庫などを変更し、販売を停止できます。販売停止時は `active=0` にして商品レコードを保持します。 |
+| 商品閲覧と管理 | 販売中の商品を一覧・詳細で公開します。管理者は商品を登録し、価格や説明を変更し、販売を停止できます。販売停止時は `active=0` にして商品レコードを保持します。 |
 | オプション | 管理者が代表商品または既存のオプションを指定して独立した商品を登録します。価格、在庫、レビュー、注文は商品 ID ごとに管理します。 |
 | 閲覧履歴・関連商品 | ブラウザーが保持する直近12件の ID から販売中の商品を指定順に返します。同時購入の候補が5件未満なら、画面側が同じカテゴリーの候補で補います。 |
 | 配送先 | ログインした会員は自分の配送先を登録・編集・削除し、既定の配送先を選べます。郵便番号検索では町域までの候補を返します。 |
-| 入出庫管理 | `ProductService.changeStock` が在庫調整・販売・取消・返品の変更と履歴を同じトランザクションで処理します。登録時も初期数量を記録します。管理画面は商品一覧から残り5個以下を抽出します。 |
+| 入庫登録 | `mall_receive_stock` が販売中の商品の現在庫に加算します。入庫後に100万個を超える場合は ORA-20002（HTTP 409）を返します。 |
+| 手動出庫 | `mall_release_stock` が販売中の商品の現在庫から減算します。在庫不足なら ORA-20004（HTTP 409）を返します。注文・売上・配送に影響しません。 |
+| 入出庫管理 | `ProductService.changeStock` が販売・取消・返品の変更と履歴を同じトランザクションで処理します。登録時も初期数量を記録します。管理画面は商品一覧から残り5個以下を抽出します。 |
 | カートとお気に入り | 会員ごとに DB に保存します。カートでは商品を追加し、商品ごとの数量を指定し、削除できます。お気に入りは一覧、追加、解除に対応します。 |
 | 注文と模擬決済 | 受取人・電話番号・配送先を入力し、カート全体を注文します。送料は無料です。決済時点の価格と在庫をサーバーで確認し、`MOCK_CARD` または `MOCK_PAY` で模擬決済を記録します。注文時の商品名と単価を明細に保存します。 |
 | 二重注文と在庫の保護 | 同じ会員が同じ `requestKey` と注文内容で再送すると、既存の注文を返します。同じキーで内容が異なる場合は HTTP 409 を返します。会員と商品に行ロックをかけ、在庫更新、決済記録、注文保存、ポイント更新、カートの消去を同一トランザクションで実行します。 |
@@ -309,9 +334,11 @@ FROM mall_point_ledger ORDER BY id DESC;
 | GET / POST | `/api/addresses` | 本人の一覧取得・保存。`recipient`、`phone`、`address`、`preferred` を送信。`id` 付きで更新 |
 | DELETE | `/api/addresses/{id}` | 本人の配送先を削除。他会員の ID は更新・削除ともに 404 |
 | GET | `/api/addresses/postal/{code}` | ログイン必須。数字7桁に対する住所文字列の配列。該当なしは空配列、外部通信失敗は 502 |
+| POST | `/api/admin/products/{id}/receipts` | 管理者専用。例 `{"quantity":5}` → `{"previous":2,"quantity":5,"next":7}`。1～100万の整数以外は400、対象外は404、加算後100万超は409。再送すると再加算されます。 |
+| POST | `/api/admin/products/{id}/releases` | 管理者専用。例 `{"quantity":4}` → `{"previous":7,"quantity":4,"next":3}`。1～100万の整数以外は400、対象外は404、在庫不足は409。再送すると再度減算されます。 |
 | GET | `/api/admin/stock-log` | 管理者専用。`productId` で絞り込み、`before` 未満の履歴 ID を降順に最大50件返します |
 | GET | `/api/products/catalog` | `search`、`category`、`min`、`max`、`inStock`、`sort`（`latest`・`low`・`high`）、`page`（0始まり）で検索。全件数と最大24件を返します |
-| POST / PUT / DELETE | `/api/admin/products`（POST）、`/api/admin/products/{id}`（PUT・DELETE） | 管理者による商品登録・更新・販売停止。更新時はクエリ `originalStock` に編集開始時の在庫数を指定します。在庫の変更が競合した場合は HTTP 409 を返します。 |
+| POST / PUT / DELETE | `/api/admin/products`（POST）、`/api/admin/products/{id}`（PUT・DELETE） | 管理者による商品登録・更新・販売停止。初期在庫は登録時だけ指定できます。PUT では `stock` を省略し、`originalStock` は不要です。在庫数を送信すると HTTP 400 を返します。 |
 | POST | `/api/admin/products?variantOf=101` | 管理者専用。通常の商品登録と同じ本文で、指定商品と異なる名前のオプションを作成します |
 | GET / PUT / DELETE | `/api/cart`（GET・PUT）、`/api/cart/{productId}`（DELETE） | 自分のカートの参照・数量設定・削除 |
 | GET / PUT / DELETE | `/api/wishlist`（GET）、`/api/wishlist/{productId}`（PUT・DELETE） | 自分のお気に入りの参照・追加・解除 |
@@ -346,19 +373,27 @@ mvn "-Dtest=*UnitTest,ProductServiceTest" test
 | 対象 | 単体テストクラス |
 | --- | --- |
 | メール認証・会員登録 | `AuthenticationUnitTest` |
-| 商品管理・商品検索・ページング・同時購入推薦 | `ProductServiceTest`、`CatalogControllerUnitTest` |
+| 商品更新時の在庫維持・在庫指定の拒否、商品検索・ページング・同時購入推薦 | `ProductServiceTest`、`CatalogControllerUnitTest` |
 | カート・お気に入り・レビュー | `CartReviewUnitTest` |
 | イベント・画像・クーポン | `EventUnitTest` |
 | 注文・模擬決済・在庫・ポイント・配送 | `OrderServiceUnitTest` |
 | 管理者売上・返品 | `SalesReturnControllerUnitTest` |
 | デモデータ生成・再投入防止 | `DemoDatasetUnitTest` |
 
-`ShoppingMallIntegrationTest` では商品検索の正規化・境界値、推薦・売上への反映、返品の累計精算上限、同時承認、在庫保存失敗時のロールバックを確認します。同じクラスで、他会員の相談へのアクセス拒否、管理者の返信、返信待ち順の更新、購入制限と解除、在庫編集の競合、注文確認後の価格変更も検証します。対象クラスだけを実行する場合は `mvn "-Dtest=ShoppingMallIntegrationTest" test` を使用します。SQL の実行結果、認可・CSRF、並行処理や実トランザクションのロールバックは結合テストで確認します。
+`ShoppingMallIntegrationTest` では商品検索の正規化・境界値、推薦・売上への反映、返品の累計精算上限、同時承認、在庫保存失敗時のロールバックを確認します。同じクラスで、他会員の相談へのアクセス拒否、管理者の返信、返信待ち順の更新、購入制限と解除、商品編集からの在庫変更拒否、注文確認後の価格変更も検証します。対象クラスだけを実行する場合は `mvn "-Dtest=ShoppingMallIntegrationTest" test` を使用します。SQL の実行結果、認可・CSRF、並行処理や実トランザクションのロールバックは結合テストで確認します。
 
 追加の検証項目は、残り1枚を2会員が同時に取得した場合の成功1件と HTTP 409 が1件、オプション購入時の独立した在庫と取消履歴、別会員による配送先の閲覧・削除防止です。`OrderServiceUnitTest` では在庫変更処理をモックし、注文・取消後の数量を検証します。
 
 `mvn test` では、H2 の Oracle 互換モードを使い、会員権限と CSRF、メール認証、二重注文、同時注文時の在庫、トランザクションのロールバック、ポイント精算、レビュー権限、公開バナーの取得、クーポンの受取と注文への適用、配送ステータスの更新などを確認します。メール送信のテストはローカル SMTP サーバーを使用します。実際の Oracle への接続や Gmail での受信は、それぞれの環境で別途確認してください。
 
-V11 対応時は H2 で81件のテストが成功しました。Oracle での初期構築・更新、サーバーから ZipCloud への実通信、大規模データでの検索性能は別途検証が必要です。
+入出庫の結合テストだけを実行する場合は、バックエンド直下で次のコマンドを使います。既定の接続先は H2 です。
+
+```powershell
+mvn "-Dtest=ShoppingMallIntegrationTest#receipt*+release*" test
+```
+
+Oracle で検証する場合は、初期スキーマを適用した専用テストユーザーを用意します。テスト用プロセスで `SPRING_DATASOURCE_URL`、`SPRING_DATASOURCE_USERNAME`、`SPRING_DATASOURCE_PASSWORD` をその接続先に設定し、`SPRING_DATASOURCE_DRIVER_CLASS_NAME=oracle.jdbc.OracleDriver`、`SPRING_SQL_INIT_MODE=never` を指定します。
+
+V12・V13 の入出庫は H2 と Oracle の専用テストスキーマで権限・数量境界・同時入庫・残り1個の同時出庫・履歴保存失敗時のロールバックを検証します（`ShoppingMallIntegrationTest#receipt*+release*`）。テストで一時的な制約を作成するため、業務 DB では実行しないでください。サーバーから ZipCloud への実通信、大規模データでの検索性能は別途検証が必要です。
 
 現行版はローカル学習用の MVP です。パスワード再設定、ログイン試行回数の制限、配送業者との連携、注文の一部取消、商品画像のアップロード、外部決済の承認・Webhook・返金照合は未実装です。公開環境に配置する場合は、HTTPS、`COOKIE_SECURE=true`、同一オリジンの `/api` プロキシ、データベースや SMTP の認証情報の管理が必要です。

@@ -11,6 +11,6 @@ public class ProductController {
     @GetMapping("/api/products") List<Product> products() { return service.findAll(); }
     @GetMapping("/api/products/{id}") Product detail(@PathVariable long id) { return service.findById(id); }
     @PostMapping("/api/admin/products") Product create(@Valid @RequestBody ProductService.Edit body, @RequestParam(required=false) Long variantOf) { return service.create(body, variantOf); }
-    @PutMapping("/api/admin/products/{id}") Product update(@PathVariable long id, @RequestParam int originalStock, @Valid @RequestBody ProductService.Edit body) { return service.update(id,body,originalStock); }
+    @PutMapping("/api/admin/products/{id}") Product update(@PathVariable long id, @Valid @RequestBody ProductService.Edit body) { return service.update(id,body); }
     @DeleteMapping("/api/admin/products/{id}") void delete(@PathVariable long id) { service.delete(id); }
 }

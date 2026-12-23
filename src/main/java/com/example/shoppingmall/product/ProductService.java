@@ -15,7 +15,7 @@ public class ProductService {
     public record Edit(@NotBlank @Size(max=120) String name,@NotBlank @Size(max=40) String category,
         @Min(1) @Max(100000000) long price,@NotBlank @Size(max=2000) String description,
         @NotBlank @Size(max=20) String emoji,@Size(max=1000) @Pattern(regexp="^$|https://[^\\s]+",message="HTTPSの画像URLのみ使用できます。") String imageUrl,
-        @Min(0) @Max(1000000) int stock) {}
+        @Min(0) @Max(1000000) Integer stock) {}
 
     private final ProductRepository repository;
     public ProductService(ProductRepository repository) { this.repository=repository; }
@@ -44,7 +44,7 @@ public class ProductService {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"販売中の商品を選び、商品名に色やサイズを含めてください。");
             product.setVariantRoot(source.rootId());
         }
-        product.setStock(body.stock());
+        product.setStock(body.stock() == null ? 0 : body.stock());
         product.setActive(1);
         var saved = repository.saveAndFlush(product);
         repository.logStock(saved.getId(),"CREATE",0,saved.getStock(),null);
@@ -52,18 +52,11 @@ public class ProductService {
     }
     @Transactional
     public Product update(long id,Edit body) {
-        return update(id, body, null);
-    }
-    @Transactional
-    public Product update(long id, Edit body, Integer originalStock) {
-        ProductEntity product=lockEntity(id);
-        if(product.getActive()!=1) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"販売終了の商品です。");
-        int currentStock = product.getStock();
-        boolean changingStock = originalStock != null && originalStock != body.stock();
-        if (changingStock && originalStock != currentStock)
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"在庫が変更されました。商品を再読み込みしてください。");
+        if (body.stock() != null)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "在庫の変更は在庫管理で行ってください。");
+        ProductEntity product = lockEntity(id);
+        if (product.getActive() != 1) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"販売終了の商品です。");
         apply(product,body);
-        if (originalStock == null || changingStock) changeStock(product,body.stock(),"ADJUST",null);
         return view(product);
     }
     // Existing products must be locked by the caller in this transaction.
